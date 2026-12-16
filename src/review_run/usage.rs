@@ -79,16 +79,21 @@ fn from_events(events: impl Iterator<Item = Value>) -> Usage {
     let mut started = false;
     let mut seen = BTreeSet::new();
     for event in events {
-        if let Some(seq) = event.get("seq").and_then(Value::as_u64) {
-            if !seen.insert(seq) {
-                continue;
-            }
+        if let Some(seq) = event.get("seq").and_then(Value::as_u64)
+            && !seen.insert(seq)
+        {
+            continue;
         }
         let payload = &event["payload"];
         match payload["type"].as_str() {
             Some("turn_started") => started = true,
             Some("tool_call_requested") => result.tool_calls += 1,
             Some("assistant_message_completed") => completions += 1,
+            Some("assistant_message" | "assistant_attempt_settled") => {
+                if payload["outcome"]["type"].as_str() == Some("completed") {
+                    completions += 1;
+                }
+            }
             Some("token_usage_recorded") => {
                 let usage = &payload["usage"];
                 let number = |key| usage[key].as_u64().unwrap_or(0);
@@ -192,5 +197,19 @@ mod tests {
             ),
             (3, 1, 1, 1, 1)
         );
+    }
+
+    #[test]
+    fn counts_v3_assistant_message_completions_and_ignores_failed_attempts() {
+        let events = [
+            json!({"seq":1,"payload":{"type":"turn_started"}}),
+            json!({"seq":2,"payload":{"type":"assistant_message","outcome":{"type":"failed","error":"stream reset"}}}),
+            json!({"seq":3,"payload":{"type":"assistant_message","outcome":{"type":"completed"}}}),
+            json!({"seq":4,"payload":{"type":"assistant_message","outcome":{"type":"completed"}}}),
+            json!({"seq":5,"payload":{"type":"token_usage_recorded","usage":{"input_tokens":50,"output_tokens":10,"input_accounting":"inclusive","source":"provider_usage"}}}),
+        ];
+        let usage = from_events(events.into_iter());
+        assert_eq!(usage.requests, 1);
+        assert_eq!(usage.missing_usage_requests, 1);
     }
 }

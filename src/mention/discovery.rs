@@ -1,7 +1,8 @@
 use super::*;
+use fs2::FileExt;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
     Arc,
+    atomic::{AtomicBool, Ordering},
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -145,7 +146,9 @@ fn scan(
                     0
                 },
             ))?;
-            let endpoint=format!("repos/{repo}/issues/comments?sort=updated&direction=asc&since={since}&per_page=100");
+            let endpoint = format!(
+                "repos/{repo}/issues/comments?sort=updated&direction=asc&since={since}&per_page=100"
+            );
             scan_comments(api, config, &endpoint, &source.name())?;
             progress.since = started;
         }

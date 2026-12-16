@@ -73,9 +73,11 @@ fn empty_search_does_not_block_out_of_order_activity_or_repo_pages() {
     rp.last_success = Some(previous);
     scan(&mut fake, &config, &repo, &mut rp).unwrap();
     assert_eq!(fake.received.len(), 4);
-    assert!(fake.requests[3]
-        .0
-        .contains(&github::timestamp(previous - 600).unwrap()));
+    assert!(
+        fake.requests[3]
+            .0
+            .contains(&github::timestamp(previous - 600).unwrap())
+    );
     assert!(rp.since >= previous);
     assert!(fake.responses.is_empty());
 }

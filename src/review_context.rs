@@ -1,4 +1,11 @@
-fn collect_review_context(
+use std::{collections::BTreeSet, path::Path};
+
+use anyhow::{Context, Result};
+use serde_json::Value;
+
+use crate::*;
+
+pub(crate) fn collect_review_context(
     config: &Config,
     trigger: &ReviewTrigger,
     worktree: &Path,
@@ -25,9 +32,19 @@ fn collect_review_context(
         )
     })?;
     let metadata: Value = serde_json::from_str(&pr_view)?;
-    let revision = ReviewRevision::resolve(worktree, &trigger.pr,
-        Some(metadata["baseRefOid"].as_str().context("PR metadata missing base SHA")?))?;
-    anyhow::ensure!(revision.matches_metadata(&trigger.pr, &metadata), "PR base/head changed while preparing review");
+    let revision = ReviewRevision::resolve(
+        worktree,
+        &trigger.pr,
+        Some(
+            metadata["baseRefOid"]
+                .as_str()
+                .context("PR metadata missing base SHA")?,
+        ),
+    )?;
+    anyhow::ensure!(
+        revision.matches_metadata(&trigger.pr, &metadata),
+        "PR base/head changed while preparing review"
+    );
     let checks = run_command(
         "gh",
         &["pr", "checks", &pr_number, "--repo", &trigger.repo],
@@ -36,18 +53,19 @@ fn collect_review_context(
     .unwrap_or_else(|error| format!("gh pr checks unavailable: {error:#}"));
     let diff_stat = run_command(
         "git",
-        &[
-            "diff",
-            "--stat",
-            &revision.range(),
-            "--",
-        ],
+        &["diff", "--stat", &revision.range(), "--"],
         Some(worktree),
     )
     .unwrap_or_else(|error| format!("git diff --stat unavailable: {error:#}"));
     let files = pull_request_files(&trigger.repo, trigger.pr.number)?;
-    review_revision::validate_manifest(worktree, &revision,
-        metadata["changedFiles"].as_u64().context("PR metadata missing changedFiles")?, &files)?;
+    review_revision::validate_manifest(
+        worktree,
+        &revision,
+        metadata["changedFiles"]
+            .as_u64()
+            .context("PR metadata missing changedFiles")?,
+        &files,
+    )?;
     assert_review_revision_current(trigger, &revision, worktree)?;
     let (file_contexts, commentable_lines, non_commentable_files) =
         build_review_file_contexts(config, &files);
@@ -59,7 +77,11 @@ fn collect_review_context(
     let changed_files_text = if files.is_empty() {
         "No files returned.".to_string()
     } else {
-        files.iter().map(|file| file.filename.as_str()).collect::<Vec<_>>().join("\n")
+        files
+            .iter()
+            .map(|file| file.filename.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
     };
     let annotated_text = if annotated.trim().is_empty() {
         "No annotated patch lines were available.".to_string()
@@ -123,14 +145,25 @@ Non-inline-commentable files:
     })
 }
 
-fn assert_review_revision_current(trigger: &ReviewTrigger, revision: &ReviewRevision, worktree: &Path) -> Result<()> {
-    let metadata: Value = gh_json(&["pr", "view", &trigger.pr.number.to_string(), "--repo", &trigger.repo,
-        "--json", "headRefOid,baseRefOid,baseRefName"])?;
+pub(crate) fn assert_review_revision_current(
+    trigger: &ReviewTrigger,
+    revision: &ReviewRevision,
+    worktree: &Path,
+) -> Result<()> {
+    let metadata: Value = gh_json(&[
+        "pr",
+        "view",
+        &trigger.pr.number.to_string(),
+        "--repo",
+        &trigger.repo,
+        "--json",
+        "headRefOid,baseRefOid,baseRefName",
+    ])?;
     // An unrelated commit on main does not invalidate an unchanged PR diff.
     revision.ensure_current_diff(worktree, &trigger.pr, &metadata)
 }
 
-fn pull_request_files(repo: &str, pr_number: u64) -> Result<Vec<PullRequestApiFile>> {
+pub(crate) fn pull_request_files(repo: &str, pr_number: u64) -> Result<Vec<PullRequestApiFile>> {
     let endpoint = format!("repos/{repo}/pulls/{pr_number}/files?per_page=100");
     let output = run_command("gh", &["api", "--paginate", "--slurp", &endpoint], None)?;
     let pages: Vec<Vec<PullRequestApiFile>> = serde_json::from_str(&output)
@@ -138,7 +171,7 @@ fn pull_request_files(repo: &str, pr_number: u64) -> Result<Vec<PullRequestApiFi
     Ok(pages.into_iter().flatten().collect())
 }
 
-fn build_review_file_contexts(
+pub(crate) fn build_review_file_contexts(
     config: &Config,
     files: &[PullRequestApiFile],
 ) -> (
@@ -175,7 +208,7 @@ fn review_file_context(
     )
 }
 
-fn review_file_context_with_formatter(
+pub(crate) fn review_file_context_with_formatter(
     config: &Config,
     file: &PullRequestApiFile,
     commentable_lines: &mut BTreeSet<CommentLineKey>,
@@ -229,7 +262,7 @@ fn review_file_context_with_formatter(
 }
 
 #[cfg(test)]
-fn annotate_pull_files(
+pub(crate) fn annotate_pull_files(
     files: &[PullRequestApiFile],
     annotated: &mut String,
     commentable_lines: &mut BTreeSet<CommentLineKey>,
@@ -269,7 +302,7 @@ fn classify_review_file(file: &PullRequestApiFile) -> ReviewFileKind {
     }
 }
 
-fn is_docs_path(path: &str) -> bool {
+pub(crate) fn is_docs_path(path: &str) -> bool {
     path.starts_with("docs/")
         || path.ends_with(".md")
         || path.ends_with(".mdx")
@@ -277,7 +310,7 @@ fn is_docs_path(path: &str) -> bool {
         || path.ends_with(".rst")
 }
 
-fn is_generated_path(path: &str) -> bool {
+pub(crate) fn is_generated_path(path: &str) -> bool {
     path.contains("/generated/")
         || path.ends_with(".lock")
         || path.ends_with("package-lock.json")
@@ -357,7 +390,7 @@ fn parse_range_start(range: &str) -> Option<u64> {
     range.split(',').next()?.parse().ok()
 }
 
-fn one_line(value: &str) -> String {
+pub(crate) fn one_line(value: &str) -> String {
     let collapsed = value.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut out = collapsed.chars().take(500).collect::<String>();
     if collapsed.chars().count() > 500 {
@@ -366,7 +399,7 @@ fn one_line(value: &str) -> String {
     out
 }
 
-fn truncate_text(text: &mut String, max_bytes: usize) -> bool {
+pub(crate) fn truncate_text(text: &mut String, max_bytes: usize) -> bool {
     if max_bytes == 0 || text.len() <= max_bytes {
         return false;
     }

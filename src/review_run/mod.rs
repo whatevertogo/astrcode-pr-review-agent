@@ -1,5 +1,6 @@
 //! A replayable review run. Analysis does not publish to GitHub; publication is explicit.
 use super::*;
+use fs2::FileExt;
 use sha2::Digest;
 
 mod context;
@@ -134,14 +135,10 @@ fn read<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T> {
         .with_context(|| format!("read {}", path.display()))
 }
 
-pub(super) fn model_identity(run_info: &RunInfo) -> Result<Value> {
-    let current = curl_json(
-        "GET",
-        &format!("http://127.0.0.1:{}/api/models/current", run_info.port),
-        None,
-    )?;
+pub(super) async fn model_identity(host: &HostClient) -> Result<Value> {
+    let current = host.current_model().await?;
     // Hash configuration to detect changed settings without persisting credentials.
-    let config = fs::read(astrcode_dir()?.join("config.toml"))?;
+    let config = fs::read(astrcode_dir()?.join("config.toml")).unwrap_or_default();
     let instructions = fs::read(astrcode_dir()?.join("AGENTS.md")).unwrap_or_default();
     Ok(
         json!({"selection":current,"config_digest":digest(config),"host_instructions_digest":digest(instructions)}),
@@ -154,8 +151,9 @@ fn input_key(
     model: &Value,
     history: &str,
 ) -> Result<String> {
+    let redacted_config = config.without_secrets();
     let mut input = json!({
-        "version":3,"history_digest":digest(history.as_bytes()),"global_contract":review_global::CONTRACT,"snapshot":snapshot,"config":config,"model":model,
+        "version":4,"history_digest":digest(history.as_bytes()),"global_contract":review_global::CONTRACT,"snapshot":snapshot,"config":redacted_config,"model":model,
         "prompts":pipeline::PROMPT_VERSION,"protocol":PR_REVIEW_BOT_PROMPT,
         "file":FILE_REVIEW_PROMPT,"global":GLOBAL_REVIEW_PROMPT,
         "orientation":ORIENTATION_REVIEW_PROMPT,"few_shots":PR_REVIEW_FEW_SHOTS_PROMPT,
@@ -177,13 +175,9 @@ pub async fn review_cli(args: Vec<String>) -> Result<()> {
         .open(options.output.join("run.lock"))?;
     lock.try_lock_exclusive()
         .context("this output directory already has a running review")?;
-    // Read the installed policy, then isolate ALL mutable review-agent state.
-    let config_path = agent_dir()?.join("config.json");
-    let mut config: Config = if config_path.exists() {
-        read(&config_path)?
-    } else {
-        Config::default()
-    };
+    // Read the installed policy from host config.toml (or override), then isolate ALL mutable
+    // review-agent state beneath the output directory.
+    let mut config = Config::load()?;
     config.memory_dir = options.output.join("memory").to_string_lossy().into_owned();
     config.worktree_dir = options
         .output
@@ -210,8 +204,8 @@ pub async fn review_cli(args: Vec<String>) -> Result<()> {
         return Ok(());
     }
     // Unlike the poller, an experiment never starts or restarts a service.
-    let run_info: RunInfo = read(&astrcode_dir()?.join("run.json"))?;
-    let model = model_identity(&run_info)?;
+    let host = HostClient::connect()?;
+    let model = model_identity(&host).await?;
     let trigger = context::trigger(&snapshot);
     let history = crate::review_memory::relevant(&config, &trigger).unwrap_or_else(|error| {
         eprintln!(
@@ -243,7 +237,7 @@ pub async fn review_cli(args: Vec<String>) -> Result<()> {
         let mut result = match cached {
             Some(result) if result.schema_version==RESULT_SCHEMA_VERSION && result.input_key == key && !result.retryable_failures => result,
             _ => {
-                RUN_DATA_DIR.scope(run_data_dir,pipeline::analyze(&options, &config, &snapshot, &run_info, model, key, &history)).await?
+                RUN_DATA_DIR.scope(run_data_dir,pipeline::analyze(&options, &config, &snapshot, &host, model, key, &history)).await?
             },
         };
         save(&result_path, &result)?;
@@ -279,7 +273,7 @@ pub async fn review_cli(args: Vec<String>) -> Result<()> {
 pub(super) async fn poll_review(
     config: &Config,
     state: &mut State,
-    host: &RunInfo,
+    host: &HostClient,
     trigger: &ReviewTrigger,
 ) -> Result<ReviewRecord> {
     let identity: Value = gh_json(&[
@@ -322,7 +316,7 @@ pub(super) async fn poll_review(
     let mut snapshot = context::prepare(&options, &isolated)?;
     snapshot.request = trigger_instruction(trigger);
     save(&output.join("snapshot.json"), &snapshot)?;
-    let model = model_identity(host)?;
+    let model = model_identity(host).await?;
     let history_trigger = context::trigger(&snapshot);
     let relevant =
         crate::review_memory::relevant(&isolated, &history_trigger).unwrap_or_else(|error| {

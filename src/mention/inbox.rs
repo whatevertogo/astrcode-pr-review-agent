@@ -15,7 +15,7 @@ pub(super) fn atomic_create<T: Serialize>(path: &Path, value: &T) -> Result<bool
     tmp.as_file().sync_all()?;
     match tmp.persist_noclobber(path) {
         Ok(_) => {
-            fs::File::open(parent)?.sync_all()?;
+            astrcode_extension_sdk::hostpaths::sync_directory(Some(parent))?;
             Ok(true)
         }
         Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),

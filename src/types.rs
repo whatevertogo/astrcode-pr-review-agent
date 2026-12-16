@@ -1,7 +1,21 @@
+//! Domain, GitHub API, and persisted review state types.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::{
+    deserialize_contract_notes, deserialize_observations, pr_key, processed_key, review_behavior,
+    review_global, review_revision::ReviewRevision,
+};
+
 pub const AGENT_LINE: &str = "我是 whatevertogo 的替身。";
-pub const DEFAULT_MARKER: &str = "<!-- astrcode-auto-review -->";
-const COMMENT_STYLE_PROMPT: &str = include_str!("../prompts/comment-style.md");
-const PR_REVIEW_BOT_PROMPT: &str = concat!(
+pub(crate) const COMMENT_STYLE_PROMPT: &str = include_str!("../prompts/comment-style.md");
+pub(crate) const PR_REVIEW_BOT_PROMPT: &str = concat!(
     include_str!("../prompts/pr-review-bot.md"),
     "\n",
     include_str!("../prompts/review-method.md"),
@@ -10,295 +24,43 @@ const PR_REVIEW_BOT_PROMPT: &str = concat!(
     "\n",
     include_str!("../prompts/comment-style.md"),
 );
-const PR_REVIEW_FEW_SHOTS_PROMPT: &str = include_str!("../prompts/few-shots.md");
-const ORIENTATION_REVIEW_PROMPT: &str = include_str!("../prompts/orientation-review.md");
-const FILE_REVIEW_PROMPT: &str = include_str!("../prompts/file-review.md");
-const GLOBAL_REVIEW_PROMPT: &str = include_str!("../prompts/global-review.md");
-const STATE_VERSION: u32 = 1;
-const STATUS_PENDING: &str = "pending";
-const STATUS_RUNNING: &str = "running";
-const STATUS_COMMENTED: &str = "commented";
-const STATUS_FAILED: &str = "failed";
-const STATUS_ABORTED: &str = "aborted";
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Config {
-    pub github_user: String,
-    pub repos: Vec<String>,
-    /// None inherits repos; an explicit empty list grants no repository-wide mention access.
-    #[serde(default)]
-    pub mention_repos: Option<Vec<String>>,
-    #[serde(default = "default_trusted_comment_authors")]
-    pub trusted_comment_authors: Vec<String>,
-    #[serde(default = "default_mention_search_limit")]
-    pub mention_search_limit: usize,
-    pub mention: String,
-    pub comment_marker: String,
-    #[serde(default)]
-    pub webhook_enabled: bool,
-    #[serde(default = "default_webhook_listen_addr")]
-    pub webhook_listen_addr: String,
-    #[serde(default = "default_webhook_path")]
-    pub webhook_path: String,
-    #[serde(default = "default_webhook_secret_env")]
-    pub webhook_secret_env: String,
-    pub poll_interval_seconds: u64,
-    #[serde(default = "default_poll_fallback_seconds")]
-    pub poll_fallback_seconds: u64,
-    pub review_timeout_seconds: u64,
-    #[serde(default = "default_true")]
-    pub auto_review_new_prs: bool,
-    #[serde(default)]
-    pub auto_review_bootstrap_existing_open_prs: bool,
-    #[serde(default = "default_true")]
-    pub auto_review_start_comment: bool,
-    #[serde(default = "default_true")]
-    pub auto_review_failure_comment: bool,
-    #[serde(default = "default_worktree_cleanup_delay_seconds")]
-    pub worktree_cleanup_delay_seconds: u64,
-    #[serde(default = "default_session_cleanup_delay_seconds")]
-    pub session_cleanup_delay_seconds: u64,
-    #[serde(default = "default_max_inline_comments")]
-    pub max_inline_comments: usize,
-    #[serde(default = "default_max_advisory_inline_comments")]
-    pub max_advisory_inline_comments: usize,
-    #[serde(default = "default_max_p3_inline_comments")]
-    pub max_p3_inline_comments: usize,
-    #[serde(default = "default_inline_confidence_min")]
-    pub inline_confidence_min: String,
-    #[serde(default = "default_true")]
-    pub publish_observations_in_summary: bool,
-    #[serde(default = "default_review_context_max_bytes")]
-    pub review_context_max_bytes: usize,
-    #[serde(default = "default_json_repair_attempts")]
-    pub json_repair_attempts: usize,
-    #[serde(default = "default_review_pipeline")]
-    pub review_pipeline: String,
-    #[serde(default = "default_review_shard_max_bytes")]
-    pub review_shard_max_bytes: usize,
-    #[serde(default = "default_max_files_per_shard")]
-    pub max_files_per_shard: usize,
-    #[serde(default = "default_max_review_passes_per_pr")]
-    pub max_review_passes_per_pr: usize,
-    #[serde(default = "default_true")]
-    pub publish_no_findings_summary: bool,
-    #[serde(default = "default_inline_priority_max")]
-    pub inline_priority_max: String,
-    #[serde(default = "default_nitpick_inline_priority_max")]
-    pub nitpick_inline_priority_max: String,
-    #[serde(default = "default_max_nitpick_inline_comments")]
-    pub max_nitpick_inline_comments: usize,
-    #[serde(default = "default_instruction_context_max_bytes")]
-    pub instruction_context_max_bytes: usize,
-    #[serde(default = "default_true")]
-    pub deterministic_checks_enabled: bool,
-    #[serde(default = "default_true")]
-    pub full_tests_require_trigger_keyword: bool,
-    #[serde(default)]
-    pub auto_review_on_synchronize: bool,
-    pub memory_dir: String,
-    pub worktree_dir: String,
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            github_user: "whatevertogo".into(),
-            repos: vec!["VitaDynamics/Vvbot".into(), "whatevertogo/astrcodey".into()],
-            mention_repos: None,
-            trusted_comment_authors: default_trusted_comment_authors(),
-            mention_search_limit: default_mention_search_limit(),
-            mention: "@whatevertogo".into(),
-            comment_marker: DEFAULT_MARKER.into(),
-            webhook_enabled: false,
-            webhook_listen_addr: default_webhook_listen_addr(),
-            webhook_path: default_webhook_path(),
-            webhook_secret_env: default_webhook_secret_env(),
-            poll_interval_seconds: 5,
-            poll_fallback_seconds: default_poll_fallback_seconds(),
-            review_timeout_seconds: 1800,
-            auto_review_new_prs: true,
-            auto_review_bootstrap_existing_open_prs: false,
-            auto_review_start_comment: true,
-            auto_review_failure_comment: true,
-            worktree_cleanup_delay_seconds: default_worktree_cleanup_delay_seconds(),
-            session_cleanup_delay_seconds: default_session_cleanup_delay_seconds(),
-            max_inline_comments: default_max_inline_comments(),
-            max_advisory_inline_comments: default_max_advisory_inline_comments(),
-            max_p3_inline_comments: default_max_p3_inline_comments(),
-            inline_confidence_min: default_inline_confidence_min(),
-            publish_observations_in_summary: true,
-            review_context_max_bytes: default_review_context_max_bytes(),
-            json_repair_attempts: default_json_repair_attempts(),
-            review_pipeline: default_review_pipeline(),
-            review_shard_max_bytes: default_review_shard_max_bytes(),
-            max_files_per_shard: default_max_files_per_shard(),
-            max_review_passes_per_pr: default_max_review_passes_per_pr(),
-            publish_no_findings_summary: true,
-            inline_priority_max: default_inline_priority_max(),
-            nitpick_inline_priority_max: default_nitpick_inline_priority_max(),
-            max_nitpick_inline_comments: default_max_nitpick_inline_comments(),
-            instruction_context_max_bytes: default_instruction_context_max_bytes(),
-            deterministic_checks_enabled: true,
-            full_tests_require_trigger_keyword: true,
-            auto_review_on_synchronize: false,
-            memory_dir: "~/.astrcode/pr-review-agent/memory".into(),
-            worktree_dir: "~/.astrcode/pr-review-agent/worktrees".into(),
-        }
-    }
-}
-
-fn default_trusted_comment_authors() -> Vec<String> {
-    [
-        "whatevertogo",
-        "catDforD",
-        "letr007",
-        "united-pooh",
-        "Soulter",
-    ]
-    .into_iter()
-    .map(str::to_owned)
-    .collect()
-}
-
-fn default_mention_search_limit() -> usize {
-    100
-}
-
-fn default_true() -> bool {
-    true
-}
-
-fn default_webhook_listen_addr() -> String {
-    "127.0.0.1:3978".into()
-}
-
-fn default_webhook_path() -> String {
-    "/github/webhook".into()
-}
-
-fn default_webhook_secret_env() -> String {
-    "ASTRCODE_PR_REVIEW_AGENT_WEBHOOK_SECRET".into()
-}
-
-fn default_poll_fallback_seconds() -> u64 {
-    5
-}
-
-fn default_worktree_cleanup_delay_seconds() -> u64 {
-    600
-}
-
-fn default_session_cleanup_delay_seconds() -> u64 {
-    3 * 24 * 60 * 60
-}
-
-fn default_max_inline_comments() -> usize {
-    12
-}
-
-fn default_max_advisory_inline_comments() -> usize {
-    5
-}
-
-fn default_max_p3_inline_comments() -> usize {
-    4
-}
-
-fn default_inline_confidence_min() -> String {
-    "medium".into()
-}
-
-fn default_review_context_max_bytes() -> usize {
-    180_000
-}
-
-fn default_json_repair_attempts() -> usize {
-    1
-}
-
-fn default_review_pipeline() -> String {
-    "quality_first".into()
-}
-
-fn default_review_shard_max_bytes() -> usize {
-    60_000
-}
-
-fn default_max_files_per_shard() -> usize {
-    4
-}
-
-fn default_max_review_passes_per_pr() -> usize {
-    16
-}
-
-fn default_inline_priority_max() -> String {
-    "P2".into()
-}
-
-fn default_nitpick_inline_priority_max() -> String {
-    "P3".into()
-}
-
-fn default_max_nitpick_inline_comments() -> usize {
-    4
-}
-
-fn default_instruction_context_max_bytes() -> usize {
-    24_000
-}
-
-impl Config {
-    pub fn load_or_create() -> Result<Self> {
-        let dir = agent_dir()?;
-        fs::create_dir_all(&dir)?;
-        let path = dir.join("config.json");
-        if !path.exists() {
-            let config = Self::default();
-            write_json_pretty(&path, &config)?;
-            return Ok(config);
-        }
-        let config = serde_json::from_str(&fs::read_to_string(&path)?)
-            .with_context(|| format!("parse {}", path.display()))?;
-        Ok(config)
-    }
-
-    fn memory_dir_path(&self) -> Result<PathBuf> {
-        expand_home(&self.memory_dir)
-    }
-
-    fn worktree_dir_path(&self) -> Result<PathBuf> {
-        expand_home(&self.worktree_dir)
-    }
-}
+pub(crate) const PR_REVIEW_FEW_SHOTS_PROMPT: &str = include_str!("../prompts/few-shots.md");
+pub(crate) const ORIENTATION_REVIEW_PROMPT: &str = include_str!("../prompts/orientation-review.md");
+pub(crate) const FILE_REVIEW_PROMPT: &str = include_str!("../prompts/file-review.md");
+pub(crate) const GLOBAL_REVIEW_PROMPT: &str = include_str!("../prompts/global-review.md");
+pub(crate) const STATE_VERSION: u32 = 1;
+pub(crate) const STATUS_PENDING: &str = "pending";
+pub(crate) const STATUS_RUNNING: &str = "running";
+pub(crate) const STATUS_COMMENTED: &str = "commented";
+pub(crate) const STATUS_FAILED: &str = "failed";
+pub(crate) const STATUS_ABORTED: &str = "aborted";
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
-struct State {
+pub(crate) struct State {
     #[serde(default = "default_state_version")]
-    version: u32,
+    pub(crate) version: u32,
     #[serde(default)]
-    processed_comments: BTreeMap<String, ProcessedComment>,
+    pub(crate) processed_comments: BTreeMap<String, ProcessedComment>,
     #[serde(default)]
-    seen_open_prs: BTreeMap<String, SeenOpenPr>,
+    pub(crate) seen_open_prs: BTreeMap<String, SeenOpenPr>,
     #[serde(default)]
-    auto_pr_reviews: BTreeMap<String, AutoPrReview>,
+    pub(crate) auto_pr_reviews: BTreeMap<String, AutoPrReview>,
     #[serde(default)]
-    auto_review_baselined_repos: BTreeMap<String, u64>,
+    pub(crate) auto_review_baselined_repos: BTreeMap<String, u64>,
     #[serde(default)]
-    pr_sessions: BTreeMap<String, PrSession>,
+    pub(crate) pr_sessions: BTreeMap<String, PrSession>,
     #[serde(default)]
-    webhook_deliveries: BTreeMap<String, WebhookDelivery>,
+    pub(crate) webhook_deliveries: BTreeMap<String, WebhookDelivery>,
     #[serde(default)]
-    event_queue: Vec<QueuedWebhookEvent>,
+    pub(crate) event_queue: Vec<QueuedWebhookEvent>,
     #[serde(default)]
-    pr_review_memory: BTreeMap<String, PrReviewMemory>,
+    pub(crate) pr_review_memory: BTreeMap<String, PrReviewMemory>,
     #[serde(default)]
-    last_reconciliation_at: Option<u64>,
+    pub(crate) last_reconciliation_at: Option<u64>,
     #[serde(default)]
-    last_deterministic_checks: Vec<VerificationItem>,
+    pub(crate) last_deterministic_checks: Vec<VerificationItem>,
     #[serde(default)]
-    last_run: Option<RunStatus>,
+    pub(crate) last_run: Option<RunStatus>,
 }
 
 fn default_state_version() -> u32 {
@@ -306,220 +68,220 @@ fn default_state_version() -> u32 {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct PrSession {
-    repo: String,
-    pr_number: u64,
-    session_id: String,
-    worktree: String,
-    last_head_sha: String,
-    created_at: u64,
-    updated_at: u64,
+pub(crate) struct PrSession {
+    pub(crate) repo: String,
+    pub(crate) pr_number: u64,
+    pub(crate) session_id: String,
+    pub(crate) worktree: String,
+    pub(crate) last_head_sha: String,
+    pub(crate) created_at: u64,
+    pub(crate) updated_at: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct ProcessedComment {
-    repo: String,
-    pr_number: u64,
-    comment_id: u64,
-    head_sha: String,
-    session_id: Option<String>,
-    status: String,
-    started_at: u64,
-    finished_at: Option<u64>,
-    review_comment_url: Option<String>,
-    error: Option<String>,
+pub(crate) struct ProcessedComment {
+    pub(crate) repo: String,
+    pub(crate) pr_number: u64,
+    pub(crate) comment_id: u64,
+    pub(crate) head_sha: String,
+    pub(crate) session_id: Option<String>,
+    pub(crate) status: String,
+    pub(crate) started_at: u64,
+    pub(crate) finished_at: Option<u64>,
+    pub(crate) review_comment_url: Option<String>,
+    pub(crate) error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct SeenOpenPr {
-    repo: String,
-    pr_number: u64,
-    head_sha: String,
-    first_seen_at: u64,
-    last_seen_at: u64,
+pub(crate) struct SeenOpenPr {
+    pub(crate) repo: String,
+    pub(crate) pr_number: u64,
+    pub(crate) head_sha: String,
+    pub(crate) first_seen_at: u64,
+    pub(crate) last_seen_at: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct AutoPrReview {
-    repo: String,
-    pr_number: u64,
-    head_sha: String,
-    session_id: Option<String>,
-    status: String,
-    started_at: u64,
-    finished_at: Option<u64>,
-    start_comment_url: Option<String>,
-    review_comment_url: Option<String>,
-    failure_comment_url: Option<String>,
-    error: Option<String>,
+pub(crate) struct AutoPrReview {
+    pub(crate) repo: String,
+    pub(crate) pr_number: u64,
+    pub(crate) head_sha: String,
+    pub(crate) session_id: Option<String>,
+    pub(crate) status: String,
+    pub(crate) started_at: u64,
+    pub(crate) finished_at: Option<u64>,
+    pub(crate) start_comment_url: Option<String>,
+    pub(crate) review_comment_url: Option<String>,
+    pub(crate) failure_comment_url: Option<String>,
+    pub(crate) error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct RunStatus {
-    started_at: u64,
-    finished_at: Option<u64>,
-    status: String,
-    message: String,
+pub(crate) struct RunStatus {
+    pub(crate) started_at: u64,
+    pub(crate) finished_at: Option<u64>,
+    pub(crate) status: String,
+    pub(crate) message: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct WebhookDelivery {
-    delivery_id: String,
-    event: String,
-    action: Option<String>,
-    status: String,
-    received_at: u64,
-    processed_at: Option<u64>,
-    message: Option<String>,
+pub(crate) struct WebhookDelivery {
+    pub(crate) delivery_id: String,
+    pub(crate) event: String,
+    pub(crate) action: Option<String>,
+    pub(crate) status: String,
+    pub(crate) received_at: u64,
+    pub(crate) processed_at: Option<u64>,
+    pub(crate) message: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct QueuedWebhookEvent {
-    id: String,
-    delivery_id: String,
-    event: String,
-    action: String,
-    repo: String,
-    pr_number: u64,
-    head_sha: String,
-    base_ref_name: String,
-    pr_title: String,
-    pr_url: String,
-    pr_body: Option<String>,
-    comment_id: Option<u64>,
-    comment_body: Option<String>,
-    comment_author: Option<String>,
-    comment_url: Option<String>,
-    status: String,
-    queued_at: u64,
-    processed_at: Option<u64>,
-    error: Option<String>,
+pub(crate) struct QueuedWebhookEvent {
+    pub(crate) id: String,
+    pub(crate) delivery_id: String,
+    pub(crate) event: String,
+    pub(crate) action: String,
+    pub(crate) repo: String,
+    pub(crate) pr_number: u64,
+    pub(crate) head_sha: String,
+    pub(crate) base_ref_name: String,
+    pub(crate) pr_title: String,
+    pub(crate) pr_url: String,
+    pub(crate) pr_body: Option<String>,
+    pub(crate) comment_id: Option<u64>,
+    pub(crate) comment_body: Option<String>,
+    pub(crate) comment_author: Option<String>,
+    pub(crate) comment_url: Option<String>,
+    pub(crate) status: String,
+    pub(crate) queued_at: u64,
+    pub(crate) processed_at: Option<u64>,
+    pub(crate) error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct SpooledWebhookEvent {
-    event: String,
-    delivery_id: String,
-    payload: Value,
-    spooled_at: u64,
+pub(crate) struct SpooledWebhookEvent {
+    pub(crate) event: String,
+    pub(crate) delivery_id: String,
+    pub(crate) payload: Value,
+    pub(crate) spooled_at: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
-struct PrReviewMemory {
+pub(crate) struct PrReviewMemory {
     #[serde(default)]
-    reviewed_ranges: Vec<ReviewedRange>,
+    pub(crate) reviewed_ranges: Vec<ReviewedRange>,
     #[serde(default)]
-    posted_findings: BTreeMap<String, FindingMemory>,
+    pub(crate) posted_findings: BTreeMap<String, FindingMemory>,
     #[serde(default)]
-    summary_findings: BTreeMap<String, FindingMemory>,
+    pub(crate) summary_findings: BTreeMap<String, FindingMemory>,
     #[serde(default)]
-    observations: Vec<ObservationMemory>,
+    pub(crate) observations: Vec<ObservationMemory>,
     #[serde(default)]
-    last_head_sha: Option<String>,
+    pub(crate) last_head_sha: Option<String>,
     #[serde(default)]
-    last_reviewed_at: Option<u64>,
+    pub(crate) last_reviewed_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct ReviewedRange {
-    base_sha: String,
-    head_sha: String,
-    reviewed_at: u64,
-    session_id: Option<String>,
+pub(crate) struct ReviewedRange {
+    pub(crate) base_sha: String,
+    pub(crate) head_sha: String,
+    pub(crate) reviewed_at: u64,
+    pub(crate) session_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct FindingMemory {
-    fingerprint: String,
-    priority: String,
+pub(crate) struct FindingMemory {
+    pub(crate) fingerprint: String,
+    pub(crate) priority: String,
     #[serde(default)]
-    kind: String,
+    pub(crate) kind: String,
     #[serde(default)]
-    confidence: String,
-    title: String,
-    path: Option<String>,
-    line: Option<u64>,
-    head_sha: String,
-    status: String,
-    posted_at: u64,
+    pub(crate) confidence: String,
+    pub(crate) title: String,
+    pub(crate) path: Option<String>,
+    pub(crate) line: Option<u64>,
+    pub(crate) head_sha: String,
+    pub(crate) status: String,
+    pub(crate) posted_at: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct ObservationMemory {
-    confidence: String,
-    category: String,
-    title: String,
-    path: Option<String>,
-    line: Option<u64>,
-    summary: String,
-    head_sha: String,
-    recorded_at: u64,
+pub(crate) struct ObservationMemory {
+    pub(crate) confidence: String,
+    pub(crate) category: String,
+    pub(crate) title: String,
+    pub(crate) path: Option<String>,
+    pub(crate) line: Option<u64>,
+    pub(crate) summary: String,
+    pub(crate) head_sha: String,
+    pub(crate) recorded_at: u64,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct PullRequest {
-    number: u64,
-    title: String,
-    url: String,
-    head_ref_oid: String,
-    base_ref_name: String,
+pub(crate) struct PullRequest {
+    pub(crate) number: u64,
+    pub(crate) title: String,
+    pub(crate) url: String,
+    pub(crate) head_ref_oid: String,
+    pub(crate) base_ref_name: String,
     #[serde(default)]
-    body: Option<String>,
+    pub(crate) body: Option<String>,
     #[serde(default)]
-    files: Vec<PullRequestFile>,
+    pub(crate) files: Vec<PullRequestFile>,
     #[serde(default)]
-    author: Option<GhUser>,
+    pub(crate) author: Option<GhUser>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-struct PullRequestFile {
-    path: String,
+pub(crate) struct PullRequestFile {
+    pub(crate) path: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-struct PullRequestApiFile {
-    filename: String,
+pub(crate) struct PullRequestApiFile {
+    pub(crate) filename: String,
     #[serde(default)]
-    status: Option<String>,
+    pub(crate) status: Option<String>,
     #[serde(default)]
-    additions: u64,
+    pub(crate) additions: u64,
     #[serde(default)]
-    deletions: u64,
+    pub(crate) deletions: u64,
     #[serde(default)]
-    changes: u64,
+    pub(crate) changes: u64,
     #[serde(default)]
-    patch: Option<String>,
+    pub(crate) patch: Option<String>,
     #[serde(default)]
-    previous_filename: Option<String>,
+    pub(crate) previous_filename: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct ReviewContext {
+pub(crate) struct ReviewContext {
     #[serde(default)]
-    revision: Option<ReviewRevision>,
-    text: String,
-    commentable_lines: BTreeSet<CommentLineKey>,
-    non_commentable_files: Vec<String>,
-    truncated: bool,
-    files: Vec<ReviewFileContext>,
+    pub(crate) revision: Option<ReviewRevision>,
+    pub(crate) text: String,
+    pub(crate) commentable_lines: BTreeSet<CommentLineKey>,
+    pub(crate) non_commentable_files: Vec<String>,
+    pub(crate) truncated: bool,
+    pub(crate) files: Vec<ReviewFileContext>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct ReviewFileContext {
-    path: String,
-    status: String,
-    additions: u64,
-    deletions: u64,
-    changes: u64,
-    previous_filename: Option<String>,
-    annotated_patch: String,
-    kind: ReviewFileKind,
-    bytes: usize,
+pub(crate) struct ReviewFileContext {
+    pub(crate) path: String,
+    pub(crate) status: String,
+    pub(crate) additions: u64,
+    pub(crate) deletions: u64,
+    pub(crate) changes: u64,
+    pub(crate) previous_filename: Option<String>,
+    pub(crate) annotated_patch: String,
+    pub(crate) kind: ReviewFileKind,
+    pub(crate) bytes: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-enum ReviewFileKind {
+pub(crate) enum ReviewFileKind {
     Code,
     Docs,
     Generated,
@@ -528,7 +290,7 @@ enum ReviewFileKind {
 }
 
 impl ReviewFileKind {
-    fn coverage_status(self) -> CoverageStatus {
+    pub(crate) fn coverage_status(self) -> CoverageStatus {
         match self {
             Self::Code | Self::Docs => CoverageStatus::Pending,
             Self::Generated => CoverageStatus::SkippedGenerated,
@@ -537,7 +299,7 @@ impl ReviewFileKind {
         }
     }
 
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Code => "code",
             Self::Docs => "docs",
@@ -549,16 +311,16 @@ impl ReviewFileKind {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct ReviewShard {
-    index: usize,
-    files: Vec<ReviewFileContext>,
-    bytes: usize,
+pub(crate) struct ReviewShard {
+    pub(crate) index: usize,
+    pub(crate) files: Vec<ReviewFileContext>,
+    pub(crate) bytes: usize,
     #[serde(default)]
-    focus: String,
+    pub(crate) focus: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-enum CoverageStatus {
+pub(crate) enum CoverageStatus {
     Pending,
     Reviewed,
     NoPatch,
@@ -568,7 +330,7 @@ enum CoverageStatus {
 }
 
 impl CoverageStatus {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Pending => "pending",
             Self::Reviewed => "reviewed",
@@ -581,19 +343,24 @@ impl CoverageStatus {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct CoverageEntry {
-    path: String,
-    status: CoverageStatus,
-    reason: String,
+pub(crate) struct CoverageEntry {
+    pub(crate) path: String,
+    pub(crate) status: CoverageStatus,
+    pub(crate) reason: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct ReviewCoverage {
-    entries: BTreeMap<String, CoverageEntry>,
+pub(crate) struct ReviewCoverage {
+    pub(crate) entries: BTreeMap<String, CoverageEntry>,
 }
 
 impl ReviewCoverage {
-    fn mark(&mut self, path: impl Into<String>, status: CoverageStatus, reason: impl Into<String>) {
+    pub(crate) fn mark(
+        &mut self,
+        path: impl Into<String>,
+        status: CoverageStatus,
+        reason: impl Into<String>,
+    ) {
         let path = path.into();
         let replace = self
             .entries
@@ -612,25 +379,25 @@ impl ReviewCoverage {
         }
     }
 
-    fn reviewed_count(&self) -> usize {
+    pub(crate) fn reviewed_count(&self) -> usize {
         self.entries
             .values()
             .filter(|entry| entry.status == CoverageStatus::Reviewed)
             .count()
     }
 
-    fn total_count(&self) -> usize {
+    pub(crate) fn total_count(&self) -> usize {
         self.entries.len()
     }
 
-    fn incomplete_entries(&self) -> Vec<&CoverageEntry> {
+    pub(crate) fn incomplete_entries(&self) -> Vec<&CoverageEntry> {
         self.entries
             .values()
             .filter(|entry| entry.status != CoverageStatus::Reviewed)
             .collect()
     }
 
-    fn summary_lines(&self) -> String {
+    pub(crate) fn summary_lines(&self) -> String {
         if self.entries.is_empty() {
             return "- No files in manifest".into();
         }
@@ -650,27 +417,27 @@ impl ReviewCoverage {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-struct CommentLineKey {
-    path: String,
-    side: CommentSide,
-    line: u64,
+pub(crate) struct CommentLineKey {
+    pub(crate) path: String,
+    pub(crate) side: CommentSide,
+    pub(crate) line: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-enum CommentSide {
+pub(crate) enum CommentSide {
     Right,
     Left,
 }
 
 impl CommentSide {
-    fn as_github(self) -> &'static str {
+    pub(crate) fn as_github(self) -> &'static str {
         match self {
             Self::Right => "RIGHT",
             Self::Left => "LEFT",
         }
     }
 
-    fn parse(value: &str) -> Option<Self> {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_uppercase().as_str() {
             "RIGHT" => Some(Self::Right),
             "LEFT" => Some(Self::Left),
@@ -680,89 +447,89 @@ impl CommentSide {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
-struct ReviewBotOutput {
+pub(crate) struct ReviewBotOutput {
     #[serde(default, deserialize_with = "review_behavior::deserialize_chains")]
-    review_chains: Vec<review_behavior::ReviewChain>,
+    pub(crate) review_chains: Vec<review_behavior::ReviewChain>,
     #[serde(default)]
-    global_review_complete: bool,
+    pub(crate) global_review_complete: bool,
     #[serde(default)]
-    candidate_checks: Vec<review_global::CandidateCheck>,
+    pub(crate) candidate_checks: Vec<review_global::CandidateCheck>,
     #[serde(default)]
-    confirmed_findings: Vec<ReviewFinding>,
+    pub(crate) confirmed_findings: Vec<ReviewFinding>,
     #[serde(default)]
-    advisory_findings: Vec<ReviewFinding>,
+    pub(crate) advisory_findings: Vec<ReviewFinding>,
     #[serde(default, deserialize_with = "deserialize_observations")]
-    observations: Vec<ReviewObservation>,
+    pub(crate) observations: Vec<ReviewObservation>,
     #[serde(default)]
-    files_reviewed: Vec<String>,
+    pub(crate) files_reviewed: Vec<String>,
     #[serde(default, deserialize_with = "deserialize_contract_notes")]
-    investigation_log: Vec<String>,
+    pub(crate) investigation_log: Vec<String>,
     #[serde(default, skip_deserializing)]
-    verification: Vec<VerificationItem>,
+    pub(crate) verification: Vec<VerificationItem>,
     #[serde(default)]
-    residual_risk: Vec<String>,
+    pub(crate) residual_risk: Vec<String>,
     #[serde(default)]
-    summary: Option<String>,
+    pub(crate) summary: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
-struct ReviewFinding {
+pub(crate) struct ReviewFinding {
     #[serde(default)]
-    severity: Option<String>,
+    pub(crate) severity: Option<String>,
     #[serde(default)]
-    confidence: Option<String>,
+    pub(crate) confidence: Option<String>,
     #[serde(default)]
-    category: Option<String>,
+    pub(crate) category: Option<String>,
     #[serde(default)]
-    path: Option<String>,
+    pub(crate) path: Option<String>,
     #[serde(default)]
-    side: Option<String>,
+    pub(crate) side: Option<String>,
     #[serde(default)]
-    line: Option<u64>,
+    pub(crate) line: Option<u64>,
     #[serde(default)]
-    title: Option<String>,
+    pub(crate) title: Option<String>,
     #[serde(default)]
-    issue: Option<String>,
+    pub(crate) issue: Option<String>,
     #[serde(default)]
-    evidence: Option<String>,
+    pub(crate) evidence: Option<String>,
     #[serde(default)]
-    project_context: Option<String>,
+    pub(crate) project_context: Option<String>,
     #[serde(default)]
-    impact: Option<String>,
+    pub(crate) impact: Option<String>,
     #[serde(default)]
-    fix: Option<String>,
+    pub(crate) fix: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
-struct ReviewObservation {
+pub(crate) struct ReviewObservation {
     #[serde(default)]
-    confidence: Option<String>,
+    pub(crate) confidence: Option<String>,
     #[serde(default)]
-    category: Option<String>,
+    pub(crate) category: Option<String>,
     #[serde(default)]
-    path: Option<String>,
+    pub(crate) path: Option<String>,
     #[serde(default)]
-    line: Option<u64>,
+    pub(crate) line: Option<u64>,
     #[serde(default)]
-    title: Option<String>,
+    pub(crate) title: Option<String>,
     #[serde(default)]
-    evidence: Option<String>,
+    pub(crate) evidence: Option<String>,
     #[serde(default)]
-    project_context: Option<String>,
+    pub(crate) project_context: Option<String>,
     #[serde(default)]
-    impact: Option<String>,
+    pub(crate) impact: Option<String>,
     #[serde(default)]
-    next_step: Option<String>,
+    pub(crate) next_step: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-enum FindingKind {
+pub(crate) enum FindingKind {
     Confirmed,
     Advisory,
 }
 
 impl FindingKind {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Confirmed => "Confirmed",
             Self::Advisory => "Advisory",
@@ -771,135 +538,135 @@ impl FindingKind {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
-struct FinalCommentOutput {
+pub(crate) struct FinalCommentOutput {
     #[serde(default)]
-    report: String,
+    pub(crate) report: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
-struct VerificationItem {
+pub(crate) struct VerificationItem {
     #[serde(default)]
-    command: Option<String>,
+    pub(crate) command: Option<String>,
     #[serde(default)]
-    status: Option<String>,
+    pub(crate) status: Option<String>,
     #[serde(default)]
-    notes: Option<String>,
+    pub(crate) notes: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct ValidatedFinding {
-    priority: String,
-    kind: FindingKind,
-    confidence: String,
-    category: String,
-    path: String,
-    side: CommentSide,
-    line: u64,
-    title: String,
-    issue: String,
-    evidence: String,
-    project_context: String,
-    impact: String,
-    fix: String,
-    original_index: usize,
+pub(crate) struct ValidatedFinding {
+    pub(crate) priority: String,
+    pub(crate) kind: FindingKind,
+    pub(crate) confidence: String,
+    pub(crate) category: String,
+    pub(crate) path: String,
+    pub(crate) side: CommentSide,
+    pub(crate) line: u64,
+    pub(crate) title: String,
+    pub(crate) issue: String,
+    pub(crate) evidence: String,
+    pub(crate) project_context: String,
+    pub(crate) impact: String,
+    pub(crate) fix: String,
+    pub(crate) original_index: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct UnplacedFinding {
-    priority: String,
-    kind: String,
-    confidence: String,
-    title: String,
-    path: Option<String>,
-    side: Option<String>,
-    line: Option<u64>,
-    reason: String,
+pub(crate) struct UnplacedFinding {
+    pub(crate) priority: String,
+    pub(crate) kind: String,
+    pub(crate) confidence: String,
+    pub(crate) title: String,
+    pub(crate) path: Option<String>,
+    pub(crate) side: Option<String>,
+    pub(crate) line: Option<u64>,
+    pub(crate) reason: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct ValidatedReview {
+pub(crate) struct ValidatedReview {
     #[serde(default)]
-    global_review_complete: bool,
+    pub(crate) global_review_complete: bool,
     #[serde(default)]
-    candidate_checks: Vec<review_global::CandidateCheck>,
-    inline_findings: Vec<ValidatedFinding>,
-    summary_findings: Vec<ValidatedFinding>,
-    unplaced_findings: Vec<UnplacedFinding>,
-    observations: Vec<ReviewObservation>,
-    investigation_log: Vec<String>,
-    verification: Vec<VerificationItem>,
-    residual_risk: Vec<String>,
-    summary: Option<String>,
-    coverage: Option<ReviewCoverage>,
-    debug_dir: Option<PathBuf>,
+    pub(crate) candidate_checks: Vec<review_global::CandidateCheck>,
+    pub(crate) inline_findings: Vec<ValidatedFinding>,
+    pub(crate) summary_findings: Vec<ValidatedFinding>,
+    pub(crate) unplaced_findings: Vec<UnplacedFinding>,
+    pub(crate) observations: Vec<ReviewObservation>,
+    pub(crate) investigation_log: Vec<String>,
+    pub(crate) verification: Vec<VerificationItem>,
+    pub(crate) residual_risk: Vec<String>,
+    pub(crate) summary: Option<String>,
+    pub(crate) coverage: Option<ReviewCoverage>,
+    pub(crate) debug_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
-struct PublishedReview {
-    url: Option<String>,
-    inline_review_url: Option<String>,
-    inline_review_id: Option<u64>,
-    summary_body: String,
-    inline_comments_posted: usize,
-    unplaced_findings_count: usize,
-    highest_risk: Option<String>,
-    verification: Vec<VerificationItem>,
-    posted_findings: Vec<FindingMemory>,
+pub(crate) struct PublishedReview {
+    pub(crate) url: Option<String>,
+    pub(crate) inline_review_url: Option<String>,
+    pub(crate) inline_review_id: Option<u64>,
+    pub(crate) summary_body: String,
+    pub(crate) inline_comments_posted: usize,
+    pub(crate) unplaced_findings_count: usize,
+    pub(crate) highest_risk: Option<String>,
+    pub(crate) verification: Vec<VerificationItem>,
+    pub(crate) posted_findings: Vec<FindingMemory>,
 }
 
 #[derive(Debug, Clone)]
-struct PostedPullReview {
-    url: Option<String>,
-    id: Option<u64>,
+pub(crate) struct PostedPullReview {
+    pub(crate) url: Option<String>,
+    pub(crate) id: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-struct GhUser {
-    login: String,
+pub(crate) struct GhUser {
+    pub(crate) login: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
-struct IssueComment {
-    id: u64,
-    body: Option<String>,
-    user: Option<GhUser>,
-    html_url: Option<String>,
-    created_at: Option<String>,
+pub(crate) struct IssueComment {
+    pub(crate) id: u64,
+    pub(crate) body: Option<String>,
+    pub(crate) user: Option<GhUser>,
+    pub(crate) html_url: Option<String>,
+    pub(crate) created_at: Option<String>,
 }
 
 #[derive(Debug, Clone)]
-struct ReviewTrigger {
-    repo: String,
-    pr: PullRequest,
-    kind: ReviewTriggerKind,
+pub(crate) struct ReviewTrigger {
+    pub(crate) repo: String,
+    pub(crate) pr: PullRequest,
+    pub(crate) kind: ReviewTriggerKind,
 }
 
 #[derive(Debug, Clone)]
-enum ReviewTriggerKind {
+pub(crate) enum ReviewTriggerKind {
     MentionComment(IssueComment),
     NewPullRequest,
 }
 
 impl ReviewTrigger {
-    fn comment(&self) -> Option<&IssueComment> {
+    pub(crate) fn comment(&self) -> Option<&IssueComment> {
         match &self.kind {
             ReviewTriggerKind::MentionComment(comment) => Some(comment),
             ReviewTriggerKind::NewPullRequest => None,
         }
     }
 
-    fn is_auto_review(&self) -> bool {
+    pub(crate) fn is_auto_review(&self) -> bool {
         matches!(self.kind, ReviewTriggerKind::NewPullRequest)
     }
 
-    fn state_key(&self) -> String {
+    pub(crate) fn state_key(&self) -> String {
         match self.comment() {
             Some(comment) => processed_key(&self.repo, self.pr.number, comment.id),
             None => pr_key(&self.repo, self.pr.number),
         }
     }
 
-    fn trigger_kind_name(&self) -> &'static str {
+    pub(crate) fn trigger_kind_name(&self) -> &'static str {
         match self.kind {
             ReviewTriggerKind::MentionComment(_) => "mention_comment",
             ReviewTriggerKind::NewPullRequest => "new_pull_request",
@@ -908,14 +675,8 @@ impl ReviewTrigger {
 }
 
 #[derive(Debug, Clone)]
-struct PromptMemoryPaths {
-    repo_index: PathBuf,
-    pr_memory: PathBuf,
-    runs_log: PathBuf,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RunInfo {
-    port: u16,
+pub(crate) struct PromptMemoryPaths {
+    pub(crate) repo_index: PathBuf,
+    pub(crate) pr_memory: PathBuf,
+    pub(crate) runs_log: PathBuf,
 }

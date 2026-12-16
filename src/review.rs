@@ -1,44 +1,60 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, OpenOptions},
+    io::Write,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    time::Duration,
+};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use wait_timeout::ChildExt;
+
+use crate::{review_revision::ReviewRevision, *};
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct ReviewRecord {
-    repo: String,
-    pr_number: u64,
-    pr_title: String,
-    pr_url: String,
-    head_sha: String,
+pub(crate) struct ReviewRecord {
+    pub(crate) repo: String,
+    pub(crate) pr_number: u64,
+    pub(crate) pr_title: String,
+    pub(crate) pr_url: String,
+    pub(crate) head_sha: String,
     #[serde(default = "default_trigger_kind")]
-    trigger_kind: String,
+    pub(crate) trigger_kind: String,
     #[serde(default)]
-    trigger_comment_id: Option<u64>,
-    trigger_comment_url: Option<String>,
-    trigger_author: String,
-    session_id: String,
-    review_comment_url: Option<String>,
+    pub(crate) trigger_comment_id: Option<u64>,
+    pub(crate) trigger_comment_url: Option<String>,
+    pub(crate) trigger_author: String,
+    pub(crate) session_id: String,
+    pub(crate) review_comment_url: Option<String>,
     #[serde(default)]
-    related_context: Option<String>,
+    pub(crate) related_context: Option<String>,
     #[serde(default)]
-    inline_comments_posted: usize,
+    pub(crate) inline_comments_posted: usize,
     #[serde(default)]
-    unplaced_findings: usize,
+    pub(crate) unplaced_findings: usize,
     #[serde(default)]
-    highest_risk: Option<String>,
-    summary: String,
-    created_at: u64,
+    pub(crate) highest_risk: Option<String>,
+    pub(crate) summary: String,
+    pub(crate) created_at: u64,
 }
 
-type FindingValidationResult<T> = std::result::Result<T, Box<UnplacedFinding>>;
+pub(crate) type FindingValidationResult<T> = std::result::Result<T, Box<UnplacedFinding>>;
 
 fn default_trigger_kind() -> String {
     "mention_comment".into()
 }
 
-async fn review_trigger(
+pub(crate) async fn review_trigger(
     config: &Config,
     state: &mut State,
-    run_info: &RunInfo,
+    host: &HostClient,
     trigger: &ReviewTrigger,
 ) -> Result<ReviewRecord> {
     if config.review_pipeline == "quality_first" && trigger_requests_review(trigger) {
-        return review_run::poll_review(config, state, run_info, trigger).await;
+        return review_run::poll_review(config, state, host, trigger).await;
     }
     let mut trigger = trigger.clone();
     trigger.pr = pr_details(&trigger.repo, trigger.pr.number)?;
@@ -78,11 +94,11 @@ async fn review_trigger(
         None
     };
     let (mut session_id, mut reused_session) =
-        ensure_pr_session(state, run_info, &trigger, &worktree).await?;
+        ensure_pr_session(state, host, &trigger, &worktree).await?;
     let published = if let Some(context) = review_context.as_ref() {
         let mut result = run_coverage_first_review(
             config,
-            run_info,
+            host,
             &session_id,
             &trigger,
             &worktree,
@@ -104,11 +120,11 @@ async fn review_trigger(
                  {error}",
                 trigger.repo, trigger.pr.number
             );
-            session_id = create_or_replace_pr_session(state, run_info, &trigger, &worktree).await?;
+            session_id = create_or_replace_pr_session(state, host, &trigger, &worktree).await?;
             reused_session = false;
             result = run_coverage_first_review(
                 config,
-                run_info,
+                host,
                 &session_id,
                 &trigger,
                 &worktree,
@@ -129,12 +145,11 @@ async fn review_trigger(
             Ok(())
         };
         check_revision()?;
-        let mut published = publish_structured_review(
-            config, &trigger, &session_id, &validated, check_revision,
-        )?;
+        let mut published =
+            publish_structured_review(config, &trigger, &session_id, &validated, check_revision)?;
         post_final_structured_report(
             config,
-            run_info,
+            host,
             &trigger,
             &session_id,
             &validated,
@@ -154,13 +169,13 @@ async fn review_trigger(
             reused_session,
             None,
         );
-        let mut review_result = submit_prompt_and_wait(
-            run_info,
-            &session_id,
-            &prompt,
-            Duration::from_secs(config.review_timeout_seconds),
-        )
-        .await;
+        let mut review_result = host
+            .submit_prompt_and_wait(
+                &session_id,
+                &prompt,
+                Duration::from_secs(config.review_timeout_seconds),
+            )
+            .await;
         if let Err(error) = review_result.as_ref() {
             if !reused_session {
                 return Err(anyhow::anyhow!("{error:#}"));
@@ -169,7 +184,7 @@ async fn review_trigger(
                 "submit to existing PR session failed; recreating session for {}#{}: {error:#}",
                 trigger.repo, trigger.pr.number
             );
-            session_id = create_or_replace_pr_session(state, run_info, &trigger, &worktree).await?;
+            session_id = create_or_replace_pr_session(state, host, &trigger, &worktree).await?;
             reused_session = false;
             prompt = review_prompt(
                 &trigger,
@@ -179,13 +194,13 @@ async fn review_trigger(
                 reused_session,
                 None,
             );
-            review_result = submit_prompt_and_wait(
-                run_info,
-                &session_id,
-                &prompt,
-                Duration::from_secs(config.review_timeout_seconds),
-            )
-            .await;
+            review_result = host
+                .submit_prompt_and_wait(
+                    &session_id,
+                    &prompt,
+                    Duration::from_secs(config.review_timeout_seconds),
+                )
+                .await;
         }
         let review = review_result?;
         let review_comment_url = post_review_comment(config, &trigger, &session_id, &review)?;
@@ -237,7 +252,7 @@ async fn review_trigger(
 
 async fn ensure_pr_session(
     state: &mut State,
-    run_info: &RunInfo,
+    host: &HostClient,
     trigger: &ReviewTrigger,
     worktree: &Path,
 ) -> Result<(String, bool)> {
@@ -250,11 +265,11 @@ async fn ensure_pr_session(
         save_state(state)?;
         return Ok((session_id, true));
     }
-    let session_id = create_or_replace_pr_session(state, run_info, trigger, worktree).await?;
+    let session_id = create_or_replace_pr_session(state, host, trigger, worktree).await?;
     Ok((session_id, false))
 }
 
-fn update_pr_review_memory(
+pub(crate) fn update_pr_review_memory(
     state: &mut State,
     trigger: &ReviewTrigger,
     session_id: &str,
@@ -279,8 +294,11 @@ fn update_pr_review_memory(
     }
     if let Some(validated) = validated {
         for finding in &validated.summary_findings {
-            let memory_finding =
-                finding_memory_from_validated_with_status(finding, &trigger.pr.head_ref_oid, "summary_only");
+            let memory_finding = finding_memory_from_validated_with_status(
+                finding,
+                &trigger.pr.head_ref_oid,
+                "summary_only",
+            );
             memory
                 .summary_findings
                 .insert(memory_finding.fingerprint.clone(), memory_finding);
@@ -292,7 +310,10 @@ fn update_pr_review_memory(
                 &finding.confidence,
                 finding.path.as_deref().unwrap_or(""),
                 finding.side.as_deref().unwrap_or(""),
-                &finding.line.map(|line| line.to_string()).unwrap_or_default(),
+                &finding
+                    .line
+                    .map(|line| line.to_string())
+                    .unwrap_or_default(),
                 &finding.title,
                 &finding.reason,
             ]);
@@ -312,12 +333,10 @@ fn update_pr_review_memory(
                 },
             );
         }
-        memory.observations.extend(
-            validated
-                .observations
-                .iter()
-                .take(20)
-                .map(|observation| ObservationMemory {
+        memory
+            .observations
+            .extend(validated.observations.iter().take(20).map(|observation| {
+                ObservationMemory {
                     confidence: observation
                         .confidence
                         .as_deref()
@@ -345,8 +364,8 @@ fn update_pr_review_memory(
                     ),
                     head_sha: trigger.pr.head_ref_oid.clone(),
                     recorded_at: now,
-                }),
-        );
+                }
+            }));
     }
     if memory.reviewed_ranges.len() > 50 {
         let keep_from = memory.reviewed_ranges.len().saturating_sub(50);
@@ -372,11 +391,11 @@ fn update_pr_review_memory(
 
 async fn create_or_replace_pr_session(
     state: &mut State,
-    run_info: &RunInfo,
+    host: &HostClient,
     trigger: &ReviewTrigger,
     worktree: &Path,
 ) -> Result<String> {
-    let session_id = create_session(run_info, worktree).await?;
+    let session_id = host.create_session(worktree).await?;
     let now = now_epoch();
     state.pr_sessions.insert(
         pr_key(&trigger.repo, trigger.pr.number),
@@ -395,9 +414,9 @@ async fn create_or_replace_pr_session(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_coverage_first_review(
+pub(crate) async fn run_coverage_first_review(
     config: &Config,
-    run_info: &RunInfo,
+    host: &HostClient,
     session_id: &str,
     trigger: &ReviewTrigger,
     worktree: &Path,
@@ -410,8 +429,14 @@ async fn run_coverage_first_review(
     // Legacy saved snapshots may lack revision metadata, but must still use the
     // fully-qualified fetched ref, never a stale branch from the bare clone.
     let mut context = context.clone();
-    context.revision = Some(ReviewRevision::resolve(worktree, &trigger.pr,
-        context.revision.as_ref().map(|revision| revision.base_sha.as_str()))?);
+    context.revision = Some(ReviewRevision::resolve(
+        worktree,
+        &trigger.pr,
+        context
+            .revision
+            .as_ref()
+            .map(|revision| revision.base_sha.as_str()),
+    )?);
     let context = &context;
     let debug_dir = create_debug_run_dir(config, trigger).ok();
     if config.review_pipeline != "coverage_first" {
@@ -424,26 +449,32 @@ async fn run_coverage_first_review(
             Some(context),
         );
         write_debug_artifact(debug_dir.as_deref(), "legacy-review-prompt.md", &prompt);
-        let review = submit_prompt_and_wait(
-            run_info,
-            session_id,
-            &prompt,
-            Duration::from_secs(config.review_timeout_seconds),
-        )
-        .await?;
+        let review = host
+            .submit_prompt_and_wait(
+                session_id,
+                &prompt,
+                Duration::from_secs(config.review_timeout_seconds),
+            )
+            .await?;
         write_debug_artifact(debug_dir.as_deref(), "legacy-review-response.txt", &review);
-        let output = parse_or_repair_review_output(config, run_info, session_id, &review).await?;
+        let output = parse_or_repair_review_output(config, host, session_id, &review).await?;
         let mut validated = validate_review_output(config, &output, context);
         validated.debug_dir = debug_dir;
         return Ok(validated);
     }
 
-    let (run_orientation, max_file_passes) = review_global::file_budget(config.max_review_passes_per_pr)?;
+    let (run_orientation, max_file_passes) =
+        review_global::file_budget(config.max_review_passes_per_pr)?;
     let mut outputs = Vec::new();
-    let deterministic_checks = if let Some(checks)=frozen_checks {
+    let deterministic_checks = if let Some(checks) = frozen_checks {
         checks.to_vec()
     } else if config.deterministic_checks_enabled {
-        deterministic_review_verification(config, trigger, worktree, context.revision.as_ref().expect("resolved revision"))
+        deterministic_review_verification(
+            config,
+            trigger,
+            worktree,
+            context.revision.as_ref().expect("resolved revision"),
+        )
     } else {
         Vec::new()
     };
@@ -455,12 +486,18 @@ async fn run_coverage_first_review(
         context,
         deterministic_checks: &deterministic_checks,
     };
-    let empty = ReviewShard { index: 0, files: Vec::new(), bytes: 0, focus: String::new() };
+    let empty = ReviewShard {
+        index: 0,
+        files: Vec::new(),
+        bytes: 0,
+        focus: String::new(),
+    };
     // Reserve path instructions and framing before assigning any diff, not afterwards.
     let overhead = file_review_prompt(&prompt_context, memory_paths, &empty, "").len()
-        + config.instruction_context_max_bytes + 1_024;
+        + config.instruction_context_max_bytes
+        + 1_024;
     // Validate capacity before spending a model turn; orientation then proposes grouping.
-    review_planning::plan(config, context, overhead)?;
+    let initial_plan = review_planning::plan(config, context, overhead)?;
     let mut completed_parts = BTreeMap::new();
     write_debug_artifact(debug_dir.as_deref(), "review-context.txt", &context.text);
     write_debug_artifact(
@@ -469,7 +506,7 @@ async fn run_coverage_first_review(
         &serde_json::to_string_pretty(&deterministic_checks).unwrap_or_default(),
     );
     let identity = json!({"version":4,"revision":context.revision,
-        "config":config,"model":review_run::model_identity(run_info)?,"context":context.text}).to_string();
+        "config":config.without_secrets(),"model":review_run::model_identity(host).await?,"context":context.text}).to_string();
     let mut staging = match StagedReviewRun::load(trigger, identity) {
         Ok(run) => {
             write_debug_artifact(
@@ -478,16 +515,18 @@ async fn run_coverage_first_review(
                 &run.path.display().to_string(),
             );
             Some(run)
-        },
+        }
         Err(error) => {
             eprintln!(
                 "failed to initialize staged review outputs for {}#{}: {error:#}",
                 trigger.repo, trigger.pr.number
             );
             None
-        },
+        }
     };
-    if run_orientation {
+    let should_run_orientation =
+        run_orientation && (frozen_checks.is_some() || initial_plan.len() > 1);
+    if should_run_orientation {
         let prompt = orientation_review_prompt(
             config,
             trigger,
@@ -498,7 +537,7 @@ async fn run_coverage_first_review(
         );
         match submit_review_pass(
             config,
-            run_info,
+            host,
             session_id,
             &prompt,
             debug_dir.as_deref(),
@@ -510,16 +549,21 @@ async fn run_coverage_first_review(
         {
             Ok(output) => outputs.push(output),
             Err(error) => {
-                anyhow::bail!(
-                    "orientation review pass failed; review did not complete: {error:#}"
-                );
-            },
+                anyhow::bail!("orientation review pass failed; review did not complete: {error:#}");
+            }
         }
     }
 
-    let hints = outputs.first().map(|output| output.review_chains.as_slice()).unwrap_or_default();
+    let hints = outputs
+        .first()
+        .map(|output| output.review_chains.as_slice())
+        .unwrap_or_default();
     let plan = review_behavior::plan(config, context, overhead, hints, max_file_passes)?;
-    write_debug_artifact(debug_dir.as_deref(), "behavior-plan.json", &serde_json::to_string_pretty(&plan)?);
+    write_debug_artifact(
+        debug_dir.as_deref(),
+        "behavior-plan.json",
+        &serde_json::to_string_pretty(&plan)?,
+    );
     if let Some(orientation) = outputs.first_mut() {
         orientation.review_chains = plan.chains.clone();
     }
@@ -534,15 +578,19 @@ async fn run_coverage_first_review(
             context,
             deterministic_checks: &deterministic_checks,
         };
-        let instructions = instruction_context_for_shard(config, worktree, shard, context.revision.as_ref())
-            .unwrap_or_else(|error| format!("instructions unavailable: {error:#}"));
+        let instructions =
+            instruction_context_for_shard(config, worktree, shard, context.revision.as_ref())
+                .unwrap_or_else(|error| format!("instructions unavailable: {error:#}"));
         let prompt = file_review_prompt(&prompt_context, memory_paths, shard, &instructions);
-        anyhow::ensure!(prompt.len() <= config.review_context_max_bytes,
-            "file review pass {} exceeds the complete request byte budget", shard.index + 1);
+        anyhow::ensure!(
+            prompt.len() <= config.review_context_max_bytes,
+            "file review pass {} exceeds the complete request byte budget",
+            shard.index + 1
+        );
         let label = format!("file-pass-{:03}", shard.index + 1);
         match submit_review_pass(
             config,
-            run_info,
+            host,
             session_id,
             &prompt,
             debug_dir.as_deref(),
@@ -561,14 +609,13 @@ async fn run_coverage_first_review(
                     .collect::<BTreeSet<_>>();
                 completed_parts.insert(shard.index, reviewed);
                 outputs.push(output);
-            },
+            }
             Err(error) => {
                 eprintln!("file review pass {} failed: {error:#}", shard.index + 1);
-            },
+            }
         }
     }
-    if successful_file_passes == 0 && !shards.is_empty()
-    {
+    if successful_file_passes == 0 && !shards.is_empty() {
         anyhow::bail!("all file review passes failed; review did not complete");
     }
     let coverage = review_planning::coverage(context, shards, &completed_parts);
@@ -586,7 +633,7 @@ async fn run_coverage_first_review(
         let prompt = global_review_prompt(&prompt_context, &coverage, &outputs);
         match submit_review_pass(
             config,
-            run_info,
+            host,
             session_id,
             &prompt,
             debug_dir.as_deref(),
@@ -598,10 +645,8 @@ async fn run_coverage_first_review(
         {
             Ok(output) => output,
             Err(error) => {
-                anyhow::bail!(
-                    "global review pass failed; review did not complete: {error:#}"
-                );
-            },
+                anyhow::bail!("global review pass failed; review did not complete: {error:#}");
+            }
         }
     };
 
@@ -620,8 +665,7 @@ async fn run_coverage_first_review(
     write_debug_artifact(
         validated.debug_dir.as_deref(),
         "validated-findings.json",
-        &serde_json::to_string_pretty(&validated_review_debug_json(&validated))
-            .unwrap_or_default(),
+        &serde_json::to_string_pretty(&validated_review_debug_json(&validated)).unwrap_or_default(),
     );
     Ok(validated)
 }
@@ -629,7 +673,7 @@ async fn run_coverage_first_review(
 #[allow(clippy::too_many_arguments)]
 async fn submit_review_pass(
     config: &Config,
-    run_info: &RunInfo,
+    host: &HostClient,
     session_id: &str,
     prompt: &str,
     debug_dir: Option<&Path>,
@@ -637,28 +681,29 @@ async fn submit_review_pass(
     label: &str,
     candidates: Option<&[Value]>,
 ) -> Result<ReviewBotOutput> {
-    if let Some(staging) = staging.as_deref_mut() {
-        if let Some(output) = staging.output(label, prompt).filter(|output| {
+    if let Some(staging) = staging.as_deref_mut()
+        && let Some(output) = staging.output(label, prompt).filter(|output| {
             candidates.is_none_or(|items| review_global::validate(output, items).is_ok())
-        }) {
-            write_debug_artifact(
-                debug_dir,
-                &format!("{label}-response.json"),
-                &serde_json::to_string_pretty(&output).unwrap_or_default(),
-            );
-            return Ok(output);
-        }
+        })
+    {
+        write_debug_artifact(
+            debug_dir,
+            &format!("{label}-response.json"),
+            &serde_json::to_string_pretty(&output).unwrap_or_default(),
+        );
+        return Ok(output);
     }
     write_debug_artifact(debug_dir, &format!("{label}-prompt.md"), prompt);
-    let review = submit_prompt_and_wait(
-        run_info,
-        session_id,
-        prompt,
-        Duration::from_secs(config.review_timeout_seconds),
-    )
-    .await?;
+    let review = host
+        .submit_prompt_and_wait(
+            session_id,
+            prompt,
+            Duration::from_secs(config.review_timeout_seconds),
+        )
+        .await?;
     write_debug_artifact(debug_dir, &format!("{label}-response.txt"), &review);
-    let output = parse_or_repair_checked_output(config, run_info, session_id, &review, candidates).await?;
+    let output =
+        parse_or_repair_checked_output(config, host, session_id, &review, candidates).await?;
     write_debug_artifact(
         debug_dir,
         &format!("{label}-response.json"),
@@ -691,7 +736,10 @@ fn create_debug_run_dir(config: &Config, trigger: &ReviewTrigger) -> Result<Path
             "inline_confidence_min": config.inline_confidence_min,
         }
     });
-    fs::write(dir.join("run-metadata.json"), serde_json::to_vec_pretty(&metadata)?)?;
+    fs::write(
+        dir.join("run-metadata.json"),
+        serde_json::to_vec_pretty(&metadata)?,
+    )?;
     Ok(dir)
 }
 
@@ -749,7 +797,7 @@ fn validated_finding_json(finding: &ValidatedFinding) -> Value {
     })
 }
 
-fn initial_coverage(context: &ReviewContext) -> ReviewCoverage {
+pub(crate) fn initial_coverage(context: &ReviewContext) -> ReviewCoverage {
     let mut coverage = ReviewCoverage::default();
     for file in &context.files {
         coverage.mark(
@@ -761,7 +809,7 @@ fn initial_coverage(context: &ReviewContext) -> ReviewCoverage {
     coverage
 }
 
-fn coverage_residual_risk(coverage: &ReviewCoverage) -> Vec<String> {
+pub(crate) fn coverage_residual_risk(coverage: &ReviewCoverage) -> Vec<String> {
     coverage
         .incomplete_entries()
         .into_iter()
@@ -776,7 +824,7 @@ fn coverage_residual_risk(coverage: &ReviewCoverage) -> Vec<String> {
         .collect()
 }
 
-fn orientation_review_prompt(
+pub(crate) fn orientation_review_prompt(
     config: &Config,
     trigger: &ReviewTrigger,
     worktree: &Path,
@@ -865,16 +913,16 @@ fn orientation_review_prompt(
     )
 }
 
-struct PassPromptContext<'a> {
-    config: &'a Config,
-    trigger: &'a ReviewTrigger,
-    worktree: &'a Path,
-    memory: &'a str,
-    context: &'a ReviewContext,
-    deterministic_checks: &'a [VerificationItem],
+pub(crate) struct PassPromptContext<'a> {
+    pub(crate) config: &'a Config,
+    pub(crate) trigger: &'a ReviewTrigger,
+    pub(crate) worktree: &'a Path,
+    pub(crate) memory: &'a str,
+    pub(crate) context: &'a ReviewContext,
+    pub(crate) deterministic_checks: &'a [VerificationItem],
 }
 
-fn file_review_prompt(
+pub(crate) fn file_review_prompt(
     prompt: &PassPromptContext<'_>,
     memory_paths: &PromptMemoryPaths,
     shard: &ReviewShard,
@@ -970,15 +1018,20 @@ fn file_review_prompt(
         worktree = prompt.worktree.display(),
         sha = prompt.trigger.pr.head_ref_oid,
         shard_bytes = shard.bytes,
-        revision = prompt.context.revision.as_ref().map(ReviewRevision::prompt).unwrap_or_default(),
+        revision = prompt
+            .context
+            .revision
+            .as_ref()
+            .map(ReviewRevision::prompt)
+            .unwrap_or_default(),
         focus = shard.focus,
         memory = if prompt.memory.trim().is_empty() {
             "这个 PR 暂无既有记忆。"
         } else {
             prompt.memory
         },
-        pr_memory_path = memory_paths.pr_memory.display(),
-        repo_index_path = memory_paths.repo_index.display(),
+        pr_memory_path = prompt_display_path(&memory_paths.pr_memory),
+        repo_index_path = prompt_display_path(&memory_paths.repo_index),
         shard_text = shard_text,
         non_commentable = if prompt.context.non_commentable_files.is_empty() {
             "无".into()
@@ -988,7 +1041,7 @@ fn file_review_prompt(
     )
 }
 
-fn global_review_prompt(
+pub(crate) fn global_review_prompt(
     prompt: &PassPromptContext<'_>,
     coverage: &ReviewCoverage,
     outputs: &[ReviewBotOutput],
@@ -1066,7 +1119,10 @@ fn global_review_prompt(
         pr_number = prompt.trigger.pr.number,
         instructions = GLOBAL_REVIEW_PROMPT.trim(),
         contract = review_global::CONTRACT,
-        candidates = serde_json::to_string_pretty(&review_global::candidates(&merge_review_outputs(outputs))).unwrap_or_default(),
+        candidates = serde_json::to_string_pretty(&review_global::candidates(
+            &merge_review_outputs(outputs)
+        ))
+        .unwrap_or_default(),
         protocol = PR_REVIEW_BOT_PROMPT.trim(),
         few_shots = PR_REVIEW_FEW_SHOTS_PROMPT.trim(),
         repo_instructions = instruction_context_for_paths(
@@ -1085,10 +1141,16 @@ fn global_review_prompt(
         worktree = prompt.worktree.display(),
         sha = prompt.trigger.pr.head_ref_oid,
         coverage = coverage.summary_lines(),
-        outputs = serde_json::to_string_pretty(&outputs.iter().map(|o| json!({
-            "files_reviewed": o.files_reviewed, "investigation_log": o.investigation_log,
-            "review_chains": o.review_chains
-        })).collect::<Vec<_>>()).unwrap_or_else(|_| "[]".into()),
+        outputs = serde_json::to_string_pretty(
+            &outputs
+                .iter()
+                .map(|o| json!({
+                    "files_reviewed": o.files_reviewed, "investigation_log": o.investigation_log,
+                    "review_chains": o.review_chains
+                }))
+                .collect::<Vec<_>>()
+        )
+        .unwrap_or_else(|_| "[]".into()),
         memory = if prompt.memory.trim().is_empty() {
             "这个 PR 暂无既有记忆。"
         } else {
@@ -1098,7 +1160,7 @@ fn global_review_prompt(
     )
 }
 
-fn short_context_for_global_pass(context: &ReviewContext) -> String {
+pub(crate) fn short_context_for_global_pass(context: &ReviewContext) -> String {
     let manifest = context
         .files
         .iter()
@@ -1115,10 +1177,17 @@ fn short_context_for_global_pass(context: &ReviewContext) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    format!("{}\n{manifest}", context.revision.as_ref().map(ReviewRevision::prompt).unwrap_or_default())
+    format!(
+        "{}\n{manifest}",
+        context
+            .revision
+            .as_ref()
+            .map(ReviewRevision::prompt)
+            .unwrap_or_default()
+    )
 }
 
-fn reviewer_profile_for_shard(shard: &ReviewShard) -> String {
+pub(crate) fn reviewer_profile_for_shard(shard: &ReviewShard) -> String {
     let paths = shard
         .files
         .iter()
@@ -1145,7 +1214,10 @@ fn reviewer_profile_for_shard(shard: &ReviewShard) -> String {
             || path.contains("__tests__")
             || path.ends_with(".snap")
     });
-    let has_docs = shard.files.iter().any(|file| file.kind == ReviewFileKind::Docs);
+    let has_docs = shard
+        .files
+        .iter()
+        .any(|file| file.kind == ReviewFileKind::Docs);
     let mut parts = Vec::new();
     if has_rust {
         parts.push(
@@ -1186,7 +1258,7 @@ fn reviewer_profile_for_shard(shard: &ReviewShard) -> String {
     parts.join("\n")
 }
 
-fn instruction_context_for_shard(
+pub(crate) fn instruction_context_for_shard(
     config: &Config,
     worktree: &Path,
     shard: &ReviewShard,
@@ -1200,7 +1272,7 @@ fn instruction_context_for_shard(
     instruction_context_for_paths(config, worktree, &paths, revision)
 }
 
-fn instruction_context_for_paths(
+pub(crate) fn instruction_context_for_paths(
     config: &Config,
     worktree: &Path,
     changed_paths: &[String],
@@ -1260,21 +1332,41 @@ fn instruction_context_for_paths(
 }
 
 // Select from the frozen base tree so a PR cannot replace its own review policy.
-fn root_review_rule(worktree: &Path, base: &str) -> Result<Option<String>> {
-    let tree = run_command("git", &["ls-tree", base, "--", "REVIEW.md", "review.md"], Some(worktree))?;
+pub(crate) fn root_review_rule(worktree: &Path, base: &str) -> Result<Option<String>> {
+    let tree = run_command(
+        "git",
+        &["ls-tree", base, "--", "REVIEW.md", "review.md"],
+        Some(worktree),
+    )?;
     for name in ["REVIEW.md", "review.md"] {
-        if let Some(entry) = tree.lines().find(|line| line.split_once('\t').is_some_and(|(_, path)| path == name)) {
-            if !entry.starts_with("100644 blob ") && !entry.starts_with("100755 blob ") { continue; }
+        if let Some(entry) = tree
+            .lines()
+            .find(|line| line.split_once('\t').is_some_and(|(_, path)| path == name))
+        {
+            if !entry.starts_with("100644 blob ") && !entry.starts_with("100755 blob ") {
+                continue;
+            }
             let text = run_command("git", &["show", &format!("{base}:{name}")], Some(worktree))?;
             if !text.trim().is_empty() {
-                return Ok(Some(format!("## `{name}` (base `{base}`)\n{}", text.trim())));
+                return Ok(Some(format!(
+                    "## `{name}` (base `{base}`)\n{}",
+                    text.trim()
+                )));
             }
         }
     }
     Ok(None)
 }
 
-fn push_instruction_file(parts: &mut Vec<String>, worktree: &Path, relative: &str) -> Result<()> {
+fn prompt_display_path(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+pub(crate) fn push_instruction_file(
+    parts: &mut Vec<String>,
+    worktree: &Path,
+    relative: &str,
+) -> Result<()> {
     let path = worktree.join(relative);
     if path.is_file() {
         let text = fs::read_to_string(&path)?;
@@ -1285,7 +1377,7 @@ fn push_instruction_file(parts: &mut Vec<String>, worktree: &Path, relative: &st
     Ok(())
 }
 
-fn instruction_file_matches_paths(text: &str, changed_paths: &[String]) -> bool {
+pub(crate) fn instruction_file_matches_paths(text: &str, changed_paths: &[String]) -> bool {
     let Some(apply_to) = text
         .lines()
         .find(|line| line.trim_start().starts_with("applyTo:"))
@@ -1299,17 +1391,22 @@ fn instruction_file_matches_paths(text: &str, changed_paths: &[String]) -> bool 
         .filter(|pattern| !pattern.is_empty())
         .collect::<Vec<_>>();
     patterns.is_empty()
-        || changed_paths
-            .iter()
-            .any(|path| patterns.iter().any(|pattern| simple_glob_match(pattern, path)))
+        || changed_paths.iter().any(|path| {
+            patterns
+                .iter()
+                .any(|pattern| simple_glob_match(pattern, path))
+        })
 }
 
-fn simple_glob_match(pattern: &str, path: &str) -> bool {
+pub(crate) fn simple_glob_match(pattern: &str, path: &str) -> bool {
     if pattern == "*" || pattern == "**" {
         return true;
     }
     if let Some(ext) = pattern.strip_prefix("**/*.") {
-        return path.rsplit_once('.').map(|(_, suffix)| suffix == ext).unwrap_or(false);
+        return path
+            .rsplit_once('.')
+            .map(|(_, suffix)| suffix == ext)
+            .unwrap_or(false);
     }
     if let Some(prefix) = pattern.strip_suffix("/**") {
         return path.starts_with(prefix);
@@ -1331,7 +1428,7 @@ fn simple_glob_match(pattern: &str, path: &str) -> bool {
     path == pattern || path.starts_with(pattern)
 }
 
-fn format_verification_items(items: &[VerificationItem]) -> String {
+pub(crate) fn format_verification_items(items: &[VerificationItem]) -> String {
     let noteworthy = items
         .iter()
         .filter(|item| item.status.as_deref() != Some("passed"))
@@ -1343,8 +1440,7 @@ fn format_verification_items(items: &[VerificationItem]) -> String {
                 one_line(item.notes.as_deref().unwrap_or("无备注"))
             )
         })
-        .collect::<Vec<_>>()
-        ;
+        .collect::<Vec<_>>();
     if noteworthy.is_empty() {
         "没有确定性检查失败。不要汇总通过的检查。".into()
     } else {
@@ -1352,7 +1448,7 @@ fn format_verification_items(items: &[VerificationItem]) -> String {
     }
 }
 
-fn merge_review_outputs(outputs: &[ReviewBotOutput]) -> ReviewBotOutput {
+pub(crate) fn merge_review_outputs(outputs: &[ReviewBotOutput]) -> ReviewBotOutput {
     let mut merged = ReviewBotOutput::default();
     let mut reviewed = BTreeSet::new();
     for output in outputs {
@@ -1402,7 +1498,7 @@ fn merged_review_summary(outputs: &[ReviewBotOutput], finding_count: usize) -> S
     }
 }
 
-fn deterministic_review_verification(
+pub(crate) fn deterministic_review_verification(
     config: &Config,
     trigger: &ReviewTrigger,
     worktree: &Path,
@@ -1419,7 +1515,7 @@ fn deterministic_review_verification(
     if worktree.join("Cargo.toml").exists() {
         match cargo_check_scope(trigger, worktree) {
             Ok(Some(scope)) => checks.push(run_cargo_check(scope, worktree)),
-            Ok(None) => {},
+            Ok(None) => {}
             Err(error) => checks.push(verification_error("cargo metadata --no-deps", error)),
         }
         if should_run_full_tests(trigger, config) {
@@ -1461,31 +1557,37 @@ fn deterministic_review_verification(
 }
 
 #[derive(Debug, Deserialize)]
-struct CargoMetadata {
-    workspace_root: String,
-    packages: Vec<CargoMetadataPackage>,
+pub(crate) struct CargoMetadata {
+    pub(crate) workspace_root: String,
+    pub(crate) packages: Vec<CargoMetadataPackage>,
 }
 
 #[derive(Debug, Deserialize)]
-struct CargoMetadataPackage {
-    name: String,
-    manifest_path: String,
+pub(crate) struct CargoMetadataPackage {
+    pub(crate) name: String,
+    pub(crate) manifest_path: String,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum CargoCheckScope {
+pub(crate) enum CargoCheckScope {
     Workspace,
     Packages(Vec<String>),
 }
 
-fn cargo_check_scope(trigger: &ReviewTrigger, worktree: &Path) -> Result<Option<CargoCheckScope>> {
+pub(crate) fn cargo_check_scope(
+    trigger: &ReviewTrigger,
+    worktree: &Path,
+) -> Result<Option<CargoCheckScope>> {
     let changed_paths = trigger
         .pr
         .files
         .iter()
         .map(|file| file.path.clone())
         .collect::<Vec<_>>();
-    if !changed_paths.iter().any(|path| rust_verification_path(path)) {
+    if !changed_paths
+        .iter()
+        .any(|path| rust_verification_path(path))
+    {
         return Ok(None);
     }
     let output = run_command(
@@ -1497,7 +1599,7 @@ fn cargo_check_scope(trigger: &ReviewTrigger, worktree: &Path) -> Result<Option<
     Ok(Some(select_cargo_check_scope(&metadata, &changed_paths)))
 }
 
-fn select_cargo_check_scope(
+pub(crate) fn select_cargo_check_scope(
     metadata: &CargoMetadata,
     changed_paths: &[String],
 ) -> CargoCheckScope {
@@ -1536,7 +1638,7 @@ fn select_cargo_check_scope(
     CargoCheckScope::Packages(packages.into_iter().collect())
 }
 
-fn rust_verification_path(path: &str) -> bool {
+pub(crate) fn rust_verification_path(path: &str) -> bool {
     path.ends_with(".rs")
         || path.ends_with("Cargo.toml")
         || path.ends_with("Cargo.lock")
@@ -1558,7 +1660,11 @@ fn run_cargo_check(scope: CargoCheckScope, worktree: &Path) -> VerificationItem 
     let (label, args) = match scope {
         CargoCheckScope::Workspace => (
             "cargo check --workspace --all-targets".to_owned(),
-            vec!["check".to_owned(), "--workspace".to_owned(), "--all-targets".to_owned()],
+            vec![
+                "check".to_owned(),
+                "--workspace".to_owned(),
+                "--all-targets".to_owned(),
+            ],
         ),
         CargoCheckScope::Packages(packages) => {
             let mut args = vec!["check".to_owned(), "--all-targets".to_owned()];
@@ -1570,7 +1676,7 @@ fn run_cargo_check(scope: CargoCheckScope, worktree: &Path) -> VerificationItem 
                 format!("cargo check changed packages ({})", packages.join(", ")),
                 args,
             )
-        },
+        }
     };
     let args = args.iter().map(String::as_str).collect::<Vec<_>>();
     run_verification_command(&label, "cargo", &args, worktree, "cargo check passed")
@@ -1590,7 +1696,17 @@ fn verification_error(label: &str, error: anyhow::Error) -> VerificationItem {
         ),
         // Compiler progress can precede the actual error by hundreds of lines.
         // Preserve the diagnostic tail instead of publishing only progress text.
-        notes: Some(one_line(&text.lines().rev().take(8).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n"))),
+        notes: Some(one_line(
+            &text
+                .lines()
+                .rev()
+                .take(8)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )),
     }
 }
 
@@ -1616,14 +1732,14 @@ fn run_verification_command(
     }
 }
 
-fn is_environment_tooling_failure(error: &str) -> bool {
+pub(crate) fn is_environment_tooling_failure(error: &str) -> bool {
     error.contains("linker `cc` not found")
         || error.contains("command not found")
         || error.contains("No such file or directory")
         || error.contains("could not execute process")
 }
 
-fn should_run_full_tests(trigger: &ReviewTrigger, config: &Config) -> bool {
+pub(crate) fn should_run_full_tests(trigger: &ReviewTrigger, config: &Config) -> bool {
     if !config.full_tests_require_trigger_keyword {
         return true;
     }
@@ -1631,7 +1747,7 @@ fn should_run_full_tests(trigger: &ReviewTrigger, config: &Config) -> bool {
     instruction.contains("full test") || instruction.contains("跑测试")
 }
 
-fn review_prompt(
+pub(crate) fn review_prompt(
     trigger: &ReviewTrigger,
     worktree: &Path,
     memory: &str,
@@ -1681,8 +1797,7 @@ Few-shot examples:
             PR_REVIEW_FEW_SHOTS_PROMPT.trim()
         )
     } else {
-        "内置 PR 审查规范：本 trigger 不是 review 任务，因此不加载。"
-            .into()
+        "内置 PR 审查规范：本 trigger 不是 review 任务，因此不加载。".into()
     };
     let review_context_section = review_context
         .map(|context| {
@@ -1695,8 +1810,7 @@ Few-shot examples:
             )
         })
         .unwrap_or_else(|| {
-            "插件收集的 GitHub PR 上下文：本次触发不是审查任务，因此未加载。"
-                .into()
+            "插件收集的 GitHub PR 上下文：本次触发不是审查任务，因此未加载。".into()
         });
     let response_instruction = if is_review_task {
         "使用简体中文编写简洁 Markdown；每个可执行问题都放进 <finding> 标签，已检查文件列入 <files_reviewed>。不要自行发布 GitHub 评论；插件会校验标签并发布行内评论。"
@@ -1787,15 +1901,15 @@ GitHub 元数据中的变更文件：
         author = author,
         base = trigger.pr.base_ref_name,
         sha = trigger.pr.head_ref_oid,
-        worktree = worktree.display(),
-        repo_index_path = memory_paths.repo_index.display(),
-        pr_memory_path = memory_paths.pr_memory.display(),
-        runs_log_path = memory_paths.runs_log.display(),
+        worktree = prompt_display_path(worktree),
+        repo_index_path = prompt_display_path(&memory_paths.repo_index),
+        pr_memory_path = prompt_display_path(&memory_paths.pr_memory),
+        runs_log_path = prompt_display_path(&memory_paths.runs_log),
         trigger_kind = trigger.trigger_kind_name(),
         comment_id = trigger
             .comment()
             .map(|comment| comment.id.to_string())
-        .unwrap_or_else(|| "无；新 PR 自动审查".into()),
+            .unwrap_or_else(|| "无；新 PR 自动审查".into()),
         trigger_author = trigger_author,
         created_at = trigger
             .comment()
@@ -1823,11 +1937,11 @@ GitHub 元数据中的变更文件：
     )
 }
 
-fn trigger_requests_review(trigger: &ReviewTrigger) -> bool {
+pub(crate) fn trigger_requests_review(trigger: &ReviewTrigger) -> bool {
     trigger.is_auto_review() || asks_for_review(&trigger_instruction(trigger))
 }
 
-fn asks_for_review(text: &str) -> bool {
+pub(crate) fn asks_for_review(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     lower.contains("review")
         || lower.contains("cr")
@@ -1837,7 +1951,7 @@ fn asks_for_review(text: &str) -> bool {
         || text.contains("看看")
 }
 
-fn trigger_instruction(trigger: &ReviewTrigger) -> String {
+pub(crate) fn trigger_instruction(trigger: &ReviewTrigger) -> String {
     match trigger.comment() {
         Some(comment) => comment.body.as_deref().unwrap_or("").to_owned(),
         None => "这是新 PR 首次发现自动 review，请按插件内置 PR review bot \
@@ -1863,7 +1977,7 @@ fn changed_file_summary(pr: &PullRequest) -> String {
 const CHECKOUT_COMMAND_ATTEMPTS: usize = 3;
 const CHECKOUT_RETRY_DELAY: Duration = Duration::from_secs(2);
 
-fn checkout_pr(config: &Config, repo: &str, pr: &PullRequest) -> Result<PathBuf> {
+pub(crate) fn checkout_pr(config: &Config, repo: &str, pr: &PullRequest) -> Result<PathBuf> {
     let root = config.worktree_dir_path()?;
     fs::create_dir_all(&root)?;
     let repo_root = root.join(repo_key(repo));
@@ -2019,9 +2133,8 @@ fn create_worktree_from_cache(
         || {
             prune_repo_worktrees(cache);
             if target.exists() {
-                fs::remove_dir_all(target).with_context(|| {
-                    format!("remove incomplete worktree {}", target.display())
-                })?;
+                fs::remove_dir_all(target)
+                    .with_context(|| format!("remove incomplete worktree {}", target.display()))?;
                 prune_repo_worktrees(cache);
             }
             run_command_with_timeout(
@@ -2063,7 +2176,7 @@ fn cache_for_pr_worktree(worktree: &Path) -> Option<PathBuf> {
     cache.join("HEAD").exists().then_some(cache)
 }
 
-fn remove_pr_worktree(worktree: &Path) -> Result<()> {
+pub(crate) fn remove_pr_worktree(worktree: &Path) -> Result<()> {
     if let Some(cache) = cache_for_pr_worktree(worktree) {
         if worktree.exists() {
             let cache_arg = path_str(&cache)?.to_owned();
@@ -2101,7 +2214,7 @@ fn remove_pr_worktree(worktree: &Path) -> Result<()> {
     Ok(())
 }
 
-fn configured_open_prs(config: &Config) -> Result<Vec<(String, PullRequest)>> {
+pub(crate) fn configured_open_prs(config: &Config) -> Result<Vec<(String, PullRequest)>> {
     let mut candidates = BTreeMap::new();
     for repo in &config.repos {
         for pr in open_prs(repo)? {
@@ -2112,24 +2225,27 @@ fn configured_open_prs(config: &Config) -> Result<Vec<(String, PullRequest)>> {
     Ok(candidates.into_values().collect())
 }
 
-fn mention_login(config: &Config) -> String {
+pub(crate) fn mention_login(config: &Config) -> String {
     config.mention.trim().trim_start_matches('@').to_owned()
 }
 
 fn open_prs(repo: &str) -> Result<Vec<PullRequest>> {
-    gh_json_with_timeout(&[
-        "pr",
-        "list",
-        "--repo",
-        repo,
-        "--state",
-        "open",
-        "--json",
-        "number,title,url,headRefOid,baseRefName,author",
-    ], poll_command_timeout())
+    gh_json_with_timeout(
+        &[
+            "pr",
+            "list",
+            "--repo",
+            repo,
+            "--state",
+            "open",
+            "--json",
+            "number,title,url,headRefOid,baseRefName,author",
+        ],
+        poll_command_timeout(),
+    )
 }
 
-fn pr_details(repo: &str, pr_number: u64) -> Result<PullRequest> {
+pub(crate) fn pr_details(repo: &str, pr_number: u64) -> Result<PullRequest> {
     gh_json(&[
         "pr",
         "view",
@@ -2141,7 +2257,7 @@ fn pr_details(repo: &str, pr_number: u64) -> Result<PullRequest> {
     ])
 }
 
-fn add_comment_reaction(repo: &str, comment_id: u64, reaction: &str) -> Result<()> {
+pub(crate) fn add_comment_reaction(repo: &str, comment_id: u64, reaction: &str) -> Result<()> {
     let result = run_command_with_timeout(
         "gh",
         &[
@@ -2164,14 +2280,14 @@ fn add_comment_reaction(repo: &str, comment_id: u64, reaction: &str) -> Result<(
                 || error.to_string().contains("already exists") =>
         {
             Ok(())
-        },
+        }
         Err(error) => {
             Err(error).with_context(|| format!("add reaction to {repo} comment {comment_id}"))
-        },
+        }
     }
 }
 
-fn post_review_comment(
+pub(crate) fn post_review_comment(
     config: &Config,
     trigger: &ReviewTrigger,
     session_id: &str,
@@ -2200,7 +2316,7 @@ fn post_review_comment(
         .map(ToOwned::to_owned))
 }
 
-fn review_comment_body(
+pub(crate) fn review_comment_body(
     config: &Config,
     trigger: &ReviewTrigger,
     session_id: &str,
@@ -2219,7 +2335,7 @@ fn review_comment_body(
     body
 }
 
-fn post_auto_review_start_comment(
+pub(crate) fn post_auto_review_start_comment(
     config: &Config,
     trigger: &ReviewTrigger,
 ) -> Result<Option<String>> {
@@ -2230,7 +2346,7 @@ fn post_auto_review_start_comment(
     post_issue_comment(&trigger.repo, trigger.pr.number, &body)
 }
 
-fn auto_review_start_comment_body(config: &Config, trigger: &ReviewTrigger) -> String {
+pub(crate) fn auto_review_start_comment_body(config: &Config, trigger: &ReviewTrigger) -> String {
     format!(
         r#"{marker}
 {AGENT_LINE}
@@ -2245,7 +2361,7 @@ Head SHA：`{sha}`
     )
 }
 
-fn post_auto_review_failure_comment(
+pub(crate) fn post_auto_review_failure_comment(
     config: &Config,
     trigger: &ReviewTrigger,
     error: &str,
@@ -2257,7 +2373,7 @@ fn post_auto_review_failure_comment(
     post_issue_comment(&trigger.repo, trigger.pr.number, &body)
 }
 
-fn auto_review_failure_comment_body(
+pub(crate) fn auto_review_failure_comment_body(
     config: &Config,
     trigger: &ReviewTrigger,
     error: &str,
@@ -2287,7 +2403,7 @@ Head SHA：`{sha}`
     )
 }
 
-fn post_issue_comment(repo: &str, pr_number: u64, body: &str) -> Result<Option<String>> {
+pub(crate) fn post_issue_comment(repo: &str, pr_number: u64, body: &str) -> Result<Option<String>> {
     let payload = json!({ "body": review_comments::publication_body(body) });
     let mut file = tempfile::NamedTempFile::new()?;
     serde_json::to_writer(file.as_file_mut(), &payload)?;
@@ -2309,16 +2425,16 @@ fn post_issue_comment(repo: &str, pr_number: u64, body: &str) -> Result<Option<S
 
 async fn parse_or_repair_review_output(
     config: &Config,
-    run_info: &RunInfo,
+    host: &HostClient,
     session_id: &str,
     initial: &str,
 ) -> Result<ReviewBotOutput> {
-    parse_or_repair_checked_output(config, run_info, session_id, initial, None).await
+    parse_or_repair_checked_output(config, host, session_id, initial, None).await
 }
 
-async fn parse_or_repair_checked_output(
+pub(crate) async fn parse_or_repair_checked_output(
     config: &Config,
-    run_info: &RunInfo,
+    host: &HostClient,
     session_id: &str,
     initial: &str,
     candidates: Option<&[Value]>,
@@ -2329,74 +2445,110 @@ async fn parse_or_repair_checked_output(
     let repairs = config.json_repair_attempts.min(1);
     for attempt in 0..=repairs {
         match parse_review_bot_output(&latest).and_then(|mut output| {
-            if attempt > 0 {
-                if let Some(original) = &original {
-                    output = review_global::repair_receipt(original, output);
-                }
+            if attempt > 0
+                && let Some(original) = &original
+            {
+                output = review_global::repair_receipt(original, output);
             }
-            if let Some(candidates) = candidates { review_global::validate(&output, candidates)?; }
+            if let Some(candidates) = candidates {
+                review_global::validate(&output, candidates)?;
+            }
             Ok(output)
         }) {
             Ok(output) => return Ok(output),
             Err(error) => {
-                last_error = Some(error);
                 if attempt == repairs {
+                    last_error = Some(error);
                     break;
                 }
-                let mut prompt = json_repair_prompt(&latest, last_error.as_ref().unwrap());
+                let mut prompt = json_repair_prompt(&latest, &error);
+                last_error = Some(error);
                 if let Some(candidates) = candidates {
                     prompt.push_str(&format!("\n{}\n候选：{}\n只修复 global_review_complete 与 candidate_checks。原始 findings、observations、investigation_log 等正文由程序原样保留；索引必须指向原始正文，不得新增、删除、重排或改写发现来凑齐回执。无法根据现有事实处置的候选不要捏造结论。", review_global::CONTRACT, serde_json::to_string(candidates)?));
                 }
-                latest = submit_prompt_and_wait(
-                    run_info,
-                    session_id,
-                    &prompt,
-                    Duration::from_secs(config.review_timeout_seconds),
-                )
-                .await?;
-            },
+                latest = host
+                    .submit_prompt_and_wait(
+                        session_id,
+                        &prompt,
+                        Duration::from_secs(config.review_timeout_seconds),
+                    )
+                    .await?;
+            }
         }
     }
     Err(last_error.unwrap_or_else(|| anyhow::anyhow!("review bot output was empty")))
 }
 
-fn parse_review_bot_output(text: &str) -> Result<ReviewBotOutput> {
+pub(crate) fn parse_review_bot_output(text: &str) -> Result<ReviewBotOutput> {
     let trimmed = text.trim();
-    let document = trimmed.strip_prefix("```json\n")
+    let document = trimmed
+        .strip_prefix("```json\n")
         .or_else(|| trimmed.strip_prefix("```\n"))
         .and_then(|body| body.strip_suffix("```"))
-        .unwrap_or(trimmed).trim();
+        .unwrap_or(trimmed)
+        .trim();
     // A complete JSON document wins over tag-looking strings inside its fields.
     if let Ok(value) = serde_json::from_str::<Value>(document) {
         return parse_review_json(value);
     }
-    let prefix = text.split_once('{').map(|(prefix, _)| prefix).unwrap_or(text);
-    let tagged_before_json = ["files_reviewed", "investigation_log", "finding", "observation",
-        "summary", "residual_risk", "global_review_complete", "candidate_check", "review_chain"]
-        .iter().any(|tag| prefix.contains(&format!("<{tag}")));
-    if !tagged_before_json {
-        if let Some(candidate) = extract_json_object(text) {
-            if let Ok(output) = serde_json::from_str(candidate).map_err(anyhow::Error::from).and_then(parse_review_json) {
-                return Ok(output);
-            }
-        }
+    let prefix = text
+        .split_once('{')
+        .map(|(prefix, _)| prefix)
+        .unwrap_or(text);
+    let tagged_before_json = [
+        "files_reviewed",
+        "investigation_log",
+        "finding",
+        "observation",
+        "summary",
+        "residual_risk",
+        "global_review_complete",
+        "candidate_check",
+        "review_chain",
+    ]
+    .iter()
+    .any(|tag| prefix.contains(&format!("<{tag}")));
+    if !tagged_before_json
+        && let Some(candidate) = extract_json_object(text)
+        && let Ok(output) = serde_json::from_str(candidate)
+            .map_err(anyhow::Error::from)
+            .and_then(parse_review_json)
+    {
+        return Ok(output);
     }
     // Prose and tagged evidence can contain literal `{}` (sets, code, config).
     // Parse the declared protocol before looking for embedded JSON objects.
     if let Ok(output) = parse_tagged_review_output(text) {
         return Ok(remove_empty_finding_placeholders(output));
     }
-    let candidate = extract_json_object(text).context("response has no review JSON or tagged blocks")?;
+    let candidate =
+        extract_json_object(text).context("response has no review JSON or tagged blocks")?;
     parse_review_json(serde_json::from_str(candidate).context("parse review JSON")?)
 }
 
 fn parse_review_json(value: Value) -> Result<ReviewBotOutput> {
-    let object = value.as_object().context("review response is not a JSON object")?;
-    anyhow::ensure!(object.keys().any(|key| matches!(key.as_str(),
-        "files_reviewed" | "confirmed_findings" | "advisory_findings" | "observations" |
-        "investigation_log" | "residual_risk" | "summary" | "global_review_complete" | "candidate_checks" | "review_chains")),
-        "JSON object has no review protocol fields");
-    Ok(remove_empty_finding_placeholders(serde_json::from_value(value)?))
+    let object = value
+        .as_object()
+        .context("review response is not a JSON object")?;
+    anyhow::ensure!(
+        object.keys().any(|key| matches!(
+            key.as_str(),
+            "files_reviewed"
+                | "confirmed_findings"
+                | "advisory_findings"
+                | "observations"
+                | "investigation_log"
+                | "residual_risk"
+                | "summary"
+                | "global_review_complete"
+                | "candidate_checks"
+                | "review_chains"
+        )),
+        "JSON object has no review protocol fields"
+    );
+    Ok(remove_empty_finding_placeholders(serde_json::from_value(
+        value,
+    )?))
 }
 
 // Ignore only empty protocol scaffolding. Partial findings with any substantive
@@ -2440,14 +2592,20 @@ fn parse_tagged_review_output(text: &str) -> Result<ReviewBotOutput> {
         }
     }
     output.global_review_complete = extract_tag_blocks(text, "global_review_complete")
-        .iter().any(|block| block.body.trim() == "true");
+        .iter()
+        .any(|block| block.body.trim() == "true");
     recognized |= output.global_review_complete;
     for block in extract_tag_blocks(text, "candidate_check") {
         recognized = true;
         output.candidate_checks.push(review_global::CandidateCheck {
             id: block.attrs.get("id").cloned().unwrap_or_default(),
             outcome: block.attrs.get("outcome").cloned().unwrap_or_default(),
-            result_index: block.attrs.get("result_index").map(|s| s.parse()).transpose().context("invalid candidate result_index")?,
+            result_index: block
+                .attrs
+                .get("result_index")
+                .map(|s| s.parse())
+                .transpose()
+                .context("invalid candidate result_index")?,
             reason: block.body.trim().to_owned(),
         });
     }
@@ -2539,7 +2697,8 @@ fn tagged_observation(block: &TaggedBlock) -> ReviewObservation {
     let sections = tagged_body_sections(&block.body);
     ReviewObservation {
         confidence: tagged_value(block, &sections, &["confidence"]).or_else(|| Some("low".into())),
-        category: tagged_value(block, &sections, &["category"]).or_else(|| Some("Observation".into())),
+        category: tagged_value(block, &sections, &["category"])
+            .or_else(|| Some("Observation".into())),
         path: tagged_value(block, &sections, &["path", "file"]),
         line: tagged_u64(block, &sections, &["line"]),
         title: tagged_value(block, &sections, &["title"])
@@ -2695,11 +2854,7 @@ fn parse_tagged_section_header(line: &str) -> Option<(String, &str)> {
         .trim_start_matches('*')
         .trim();
     let (raw_key, value) = trimmed.split_once(':')?;
-    let key = raw_key
-        .trim()
-        .trim_matches('*')
-        .trim_matches('`')
-        .trim();
+    let key = raw_key.trim().trim_matches('*').trim_matches('`').trim();
     let normalized = normalize_tag_key(key);
     matches!(
         normalized.as_str(),
@@ -2739,9 +2894,7 @@ fn parse_tagged_list(body: &str) -> Vec<String> {
 }
 
 fn normalize_tag_key(key: &str) -> String {
-    key.trim()
-        .to_ascii_lowercase()
-        .replace([' ', '-'], "_")
+    key.trim().to_ascii_lowercase().replace([' ', '-'], "_")
 }
 
 fn first_meaningful_line(text: &str) -> Option<String> {
@@ -2751,7 +2904,9 @@ fn first_meaningful_line(text: &str) -> Option<String> {
         .map(one_line)
 }
 
-fn deserialize_observations<'de, D>(deserializer: D) -> std::result::Result<Vec<ReviewObservation>, D::Error>
+pub(crate) fn deserialize_observations<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Vec<ReviewObservation>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
@@ -2779,7 +2934,7 @@ where
                 } else {
                     serde_json::from_value(Value::Object(object)).map_err(serde::de::Error::custom)
                 }
-            },
+            }
             other => Err(serde::de::Error::custom(format!(
                 "observation must be object or string, got {other}"
             ))),
@@ -2819,7 +2974,7 @@ fn legacy_observation_object(object: &serde_json::Map<String, Value>) -> ReviewO
     }
 }
 
-fn finding_fingerprint(finding: &ValidatedFinding) -> String {
+pub(crate) fn finding_fingerprint(finding: &ValidatedFinding) -> String {
     normalize_fingerprint_parts(&[
         &finding.priority,
         finding.kind.as_str(),
@@ -2832,7 +2987,7 @@ fn finding_fingerprint(finding: &ValidatedFinding) -> String {
     ])
 }
 
-fn normalize_fingerprint_parts(parts: &[&str]) -> String {
+pub(crate) fn normalize_fingerprint_parts(parts: &[&str]) -> String {
     parts
         .iter()
         .map(|part| {
@@ -2845,7 +3000,7 @@ fn normalize_fingerprint_parts(parts: &[&str]) -> String {
         .join("|")
 }
 
-fn extract_json_object(text: &str) -> Option<&str> {
+pub(crate) fn extract_json_object(text: &str) -> Option<&str> {
     let trimmed = text.trim();
     let without_fence = if trimmed.starts_with("```") {
         let after_first_line = trimmed.split_once('\n')?.1;
@@ -2861,7 +3016,7 @@ fn extract_json_object(text: &str) -> Option<&str> {
     (start <= end).then_some(&without_fence[start..=end])
 }
 
-fn json_repair_prompt(previous: &str, error: &anyhow::Error) -> String {
+pub(crate) fn json_repair_prompt(previous: &str, error: &anyhow::Error) -> String {
     format!(
         r#"{AGENT_LINE}
 
@@ -2913,7 +3068,7 @@ Previous response:
 #[allow(clippy::too_many_arguments)]
 async fn post_final_structured_report(
     config: &Config,
-    run_info: &RunInfo,
+    host: &HostClient,
     trigger: &ReviewTrigger,
     session_id: &str,
     validated: &ValidatedReview,
@@ -2922,14 +3077,15 @@ async fn post_final_structured_report(
     before_post: impl Fn() -> Result<()>,
 ) -> Result<()> {
     let report = match final_comment_report_pass(
-        config, run_info, session_id, trigger, validated, published, memory,
+        config, host, session_id, trigger, validated, published, memory,
     )
     .await
     {
         Ok(report) => report,
         Err(error) => fallback_final_report(validated, published, Some(&format!("{error:#}"))),
     };
-    let body = final_review_comment_body(config, trigger, session_id, validated, published, &report);
+    let body =
+        final_review_comment_body(config, trigger, session_id, validated, published, &report);
     write_debug_artifact(
         validated.debug_dir.as_deref(),
         "final-comment-body.md",
@@ -2942,9 +3098,9 @@ async fn post_final_structured_report(
     Ok(())
 }
 
-async fn final_comment_report_pass(
+pub(crate) async fn final_comment_report_pass(
     config: &Config,
-    run_info: &RunInfo,
+    host: &HostClient,
     session_id: &str,
     trigger: &ReviewTrigger,
     validated: &ValidatedReview,
@@ -2957,13 +3113,13 @@ async fn final_comment_report_pass(
         "final-report-prompt.md",
         &prompt,
     );
-    let response = submit_prompt_and_wait(
-        run_info,
-        session_id,
-        &prompt,
-        Duration::from_secs(config.review_timeout_seconds),
-    )
-    .await?;
+    let response = host
+        .submit_prompt_and_wait(
+            session_id,
+            &prompt,
+            Duration::from_secs(config.review_timeout_seconds),
+        )
+        .await?;
     write_debug_artifact(
         validated.debug_dir.as_deref(),
         "final-report-response.txt",
@@ -2979,7 +3135,7 @@ async fn final_comment_report_pass(
     Ok(report)
 }
 
-fn final_comment_report_prompt(
+pub(crate) fn final_comment_report_prompt(
     trigger: &ReviewTrigger,
     validated: &ValidatedReview,
     published: &PublishedReview,
@@ -3234,15 +3390,14 @@ fn final_comment_report_prompt(
     )
 }
 
-fn sanitize_final_report(report: &str) -> String {
+pub(crate) fn sanitize_final_report(report: &str) -> String {
     let mut text = report.trim().to_owned();
     let outer_fence = text
         .strip_prefix("```markdown")
         .or_else(|| text.strip_prefix("```md"))
         .or_else(|| text.strip_prefix("```"))
         .map(str::to_owned);
-    if let Some(stripped) = outer_fence
-    {
+    if let Some(stripped) = outer_fence {
         text = stripped.trim().to_owned();
         if let Some(stripped) = text.strip_suffix("```") {
             text = stripped.trim().to_owned();
@@ -3275,7 +3430,7 @@ fn sanitize_final_report(report: &str) -> String {
     text
 }
 
-fn final_review_comment_body(
+pub(crate) fn final_review_comment_body(
     config: &Config,
     trigger: &ReviewTrigger,
     session_id: &str,
@@ -3341,7 +3496,7 @@ fn final_review_comment_body(
     body
 }
 
-fn fallback_final_report(
+pub(crate) fn fallback_final_report(
     validated: &ValidatedReview,
     published: &PublishedReview,
     generation_error: Option<&str>,
@@ -3412,17 +3567,25 @@ fn fallback_final_report(
     body
 }
 
-fn publish_structured_review(
+pub(crate) fn publish_structured_review(
     config: &Config,
     trigger: &ReviewTrigger,
     session_id: &str,
     validated: &ValidatedReview,
     before_post: impl Fn() -> Result<()>,
 ) -> Result<PublishedReview> {
-    anyhow::ensure!(validated.global_review_complete, "mandatory global review has not completed; refusing to publish review");
+    anyhow::ensure!(
+        validated.global_review_complete,
+        "mandatory global review has not completed; refusing to publish review"
+    );
     let mut fallback_unplaced = validated.unplaced_findings.clone();
     let mut inline_findings = validated.inline_findings.clone();
-    apply_severity_gate(config, trigger, &mut inline_findings, &mut fallback_unplaced);
+    apply_severity_gate(
+        config,
+        trigger,
+        &mut inline_findings,
+        &mut fallback_unplaced,
+    );
     let highest_risk = inline_findings
         .first()
         .map(|finding| format!("{} {}", finding.priority, finding.title))
@@ -3501,17 +3664,17 @@ fn publish_structured_review(
 }
 
 #[derive(Debug, Default)]
-struct InlinePublishResult {
-    inline_findings: Vec<ValidatedFinding>,
-    posted_findings: Vec<FindingMemory>,
-    inline_comments_posted: usize,
-    inline_review_url: Option<String>,
-    inline_review_id: Option<u64>,
-    individual_review_urls: Vec<String>,
-    publish_error: Option<String>,
+pub(crate) struct InlinePublishResult {
+    pub(crate) inline_findings: Vec<ValidatedFinding>,
+    pub(crate) posted_findings: Vec<FindingMemory>,
+    pub(crate) inline_comments_posted: usize,
+    pub(crate) inline_review_url: Option<String>,
+    pub(crate) inline_review_id: Option<u64>,
+    pub(crate) individual_review_urls: Vec<String>,
+    pub(crate) publish_error: Option<String>,
 }
 
-fn publish_inline_findings_with_fallback<F>(
+pub(crate) fn publish_inline_findings_with_fallback<F>(
     config: &Config,
     trigger: &ReviewTrigger,
     session_id: &str,
@@ -3547,7 +3710,7 @@ where
                 .collect();
             result.inline_findings = inline_findings;
             result
-        },
+        }
         Err(batch_error) => {
             let batch_error_text =
                 format!("GitHub rejected batched inline review payload: {batch_error:#}");
@@ -3566,20 +3729,20 @@ where
                         if let Some(url) = review.url {
                             result.individual_review_urls.push(url);
                         }
-                        result
-                            .posted_findings
-                            .push(finding_memory_from_validated(
-                                &finding,
-                                &trigger.pr.head_ref_oid,
-                            ));
+                        result.posted_findings.push(finding_memory_from_validated(
+                            &finding,
+                            &trigger.pr.head_ref_oid,
+                        ));
                         result.inline_findings.push(finding);
-                    },
+                    }
                     Err(single_error) => {
                         fallback_unplaced.push(unplaced_from_validated(
                             finding,
-                            format!("{batch_error_text}; individual retry failed: {single_error:#}"),
+                            format!(
+                                "{batch_error_text}; individual retry failed: {single_error:#}"
+                            ),
                         ));
-                    },
+                    }
                 }
             }
             result.inline_comments_posted = result.inline_findings.len();
@@ -3589,11 +3752,11 @@ where
                 total.saturating_sub(result.inline_comments_posted)
             ));
             result
-        },
+        }
     }
 }
 
-fn suppress_repeated_findings(
+pub(crate) fn suppress_repeated_findings(
     state: &State,
     trigger: &ReviewTrigger,
     validated: &mut ValidatedReview,
@@ -3611,14 +3774,17 @@ fn suppress_repeated_findings(
                     finding,
                     "already posted for this PR in a previous review run".into(),
                 ));
-            },
+            }
             _ => kept.push(finding),
         }
     }
     validated.inline_findings = kept;
 }
 
-fn finding_memory_from_validated(finding: &ValidatedFinding, head_sha: &str) -> FindingMemory {
+pub(crate) fn finding_memory_from_validated(
+    finding: &ValidatedFinding,
+    head_sha: &str,
+) -> FindingMemory {
     finding_memory_from_validated_with_status(finding, head_sha, "posted")
 }
 
@@ -3641,13 +3807,14 @@ fn finding_memory_from_validated_with_status(
     }
 }
 
-fn apply_severity_gate(
+pub(crate) fn apply_severity_gate(
     config: &Config,
     trigger: &ReviewTrigger,
     inline_findings: &mut Vec<ValidatedFinding>,
     fallback_unplaced: &mut Vec<UnplacedFinding>,
 ) {
-    let default_max = normalize_priority(&config.inline_priority_max).unwrap_or_else(|| "P2".into());
+    let default_max =
+        normalize_priority(&config.inline_priority_max).unwrap_or_else(|| "P2".into());
     let nitpick_requested = trigger_instruction(trigger)
         .to_ascii_lowercase()
         .contains("nitpick")
@@ -3675,7 +3842,9 @@ fn apply_severity_gate(
             config.max_p3_inline_comments
         };
         let priority_allowed = match finding.kind {
-            FindingKind::Confirmed => rank <= max_rank || (nitpick_requested && rank <= priority_rank("P3")),
+            FindingKind::Confirmed => {
+                rank <= max_rank || (nitpick_requested && rank <= priority_rank("P3"))
+            }
             FindingKind::Advisory => rank <= priority_rank("P3"),
         };
         let advisory_allowed = finding.kind != FindingKind::Advisory
@@ -3786,7 +3955,7 @@ fn post_pull_review(
     })
 }
 
-fn pull_review_payload(
+pub(crate) fn pull_review_payload(
     config: &Config,
     trigger: &ReviewTrigger,
     body: &str,
@@ -3811,7 +3980,7 @@ fn pull_review_payload(
     })
 }
 
-fn inline_review_comment_body(config: &Config, finding: &ValidatedFinding) -> String {
+pub(crate) fn inline_review_comment_body(config: &Config, finding: &ValidatedFinding) -> String {
     format!(
         "{}\n{}",
         config.comment_marker,
@@ -3819,18 +3988,18 @@ fn inline_review_comment_body(config: &Config, finding: &ValidatedFinding) -> St
     )
 }
 
-struct StructuredReviewSummary<'a> {
-    config: &'a Config,
-    trigger: &'a ReviewTrigger,
-    session_id: &'a str,
-    validated: &'a ValidatedReview,
-    inline_comments_posted: usize,
-    unplaced_count: usize,
-    highest_risk: Option<&'a str>,
-    publish_error: Option<&'a str>,
+pub(crate) struct StructuredReviewSummary<'a> {
+    pub(crate) config: &'a Config,
+    pub(crate) trigger: &'a ReviewTrigger,
+    pub(crate) session_id: &'a str,
+    pub(crate) validated: &'a ValidatedReview,
+    pub(crate) inline_comments_posted: usize,
+    pub(crate) unplaced_count: usize,
+    pub(crate) highest_risk: Option<&'a str>,
+    pub(crate) publish_error: Option<&'a str>,
 }
 
-fn structured_review_summary_body(summary: &StructuredReviewSummary<'_>) -> String {
+pub(crate) fn structured_review_summary_body(summary: &StructuredReviewSummary<'_>) -> String {
     let trigger_line = match summary.trigger.comment() {
         Some(comment) => format!("触发评论：`{}`", comment.id),
         None => "触发：新 PR 自动审查".into(),
@@ -3922,7 +4091,7 @@ Head SHA：`{sha}`
     )
 }
 
-fn verification_summary(items: &[VerificationItem]) -> String {
+pub(crate) fn verification_summary(items: &[VerificationItem]) -> String {
     if items.is_empty() {
         return "- 未记录实际执行的检查；静态阅读不能替代编译或测试。".into();
     }
@@ -3947,14 +4116,11 @@ fn verification_summary(items: &[VerificationItem]) -> String {
     } else if passed == 0 {
         noteworthy.join("\n")
     } else {
-        format!(
-            "- {passed} 项确定性检查通过\n{}",
-            noteworthy.join("\n")
-        )
+        format!("- {passed} 项确定性检查通过\n{}", noteworthy.join("\n"))
     }
 }
 
-fn coverage_summary_for_comment(coverage: Option<&ReviewCoverage>) -> String {
+pub(crate) fn coverage_summary_for_comment(coverage: Option<&ReviewCoverage>) -> String {
     let Some(coverage) = coverage else {
         return "- 暂无覆盖范围详情".into();
     };
@@ -3987,242 +4153,31 @@ fn coverage_summary_for_comment(coverage: Option<&ReviewCoverage>) -> String {
     )
 }
 
-async fn create_session(run_info: &RunInfo, working_dir: &Path) -> Result<String> {
-    let url = format!("http://127.0.0.1:{}/api/sessions", run_info.port);
-    let response = curl_json(
-        "POST",
-        &url,
-        Some(&json!({ "workingDir": path_str(working_dir)? })),
-    )?;
-    response
-        .get("sessionId")
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned)
-        .context("create session response missing sessionId")
-}
-
-fn delete_session(run_info: &RunInfo, session_id: &str) -> Result<()> {
-    let url = format!(
-        "http://127.0.0.1:{}/api/sessions/{session_id}",
-        run_info.port
-    );
-    let _ = curl_json("DELETE", &url, None)?;
-    Ok(())
-}
-
-async fn submit_prompt(run_info: &RunInfo, session_id: &str, prompt: &str) -> Result<()> {
-    let url = format!(
-        "http://127.0.0.1:{}/api/sessions/{session_id}/prompt",
-        run_info.port
-    );
-    let _ = curl_json(
-        "POST",
-        &url,
-        Some(&json!({ "text": prompt, "attachments": [] })),
-    )?;
-    Ok(())
-}
-
-async fn submit_prompt_and_wait(
-    run_info: &RunInfo,
-    session_id: &str,
-    prompt: &str,
-    timeout: Duration,
-) -> Result<String> {
-    let before = conversation_snapshot(run_info, session_id)
-        .await
-        .map(|snapshot| assistant_text_count(&snapshot))
-        .unwrap_or(0);
-    submit_prompt(run_info, session_id, prompt).await?;
-    wait_for_review_after_count(run_info, session_id, timeout, before).await
-}
-
-async fn wait_for_review_after_count(
-    run_info: &RunInfo,
-    session_id: &str,
-    timeout: Duration,
-    previous_assistant_count: usize,
-) -> Result<String> {
-    let deadline = std::time::Instant::now() + timeout;
-    let mut last_phase = "unknown".to_string();
-    let mut idle_without_assistant_since: Option<std::time::Instant> = None;
-    while std::time::Instant::now() < deadline {
-        let snapshot = conversation_snapshot(run_info, session_id).await?;
-        // s5r-3.0 宿主快照把 phase 挪进了 control（顶层 phase 字段已移除）。
-        last_phase = snapshot
-            .get("control")
-            .and_then(|control| control.get("phase"))
-            .and_then(Value::as_str)
-            .unwrap_or("unknown")
-            .to_string();
-        match last_phase.to_ascii_lowercase().as_str() {
-            "idle" => {
-                if assistant_text_count(&snapshot) > previous_assistant_count {
-                    let text = latest_assistant_text(&snapshot)
-                        .context("review session completed without assistant text")?;
-                    return Ok(text);
-                }
-                let idle_since =
-                    idle_without_assistant_since.get_or_insert_with(std::time::Instant::now);
-                if idle_since.elapsed() >= Duration::from_secs(30) {
-                    let detail = latest_session_error_message(session_id)
-                        .unwrap_or_else(|| {
-                            "review session became idle without producing a new assistant response"
-                                .into()
-                        });
-                    anyhow::bail!(
-                        "review session became idle without producing a new assistant response; \
-                         latest session error: {detail}"
-                    );
-                }
-                tokio::time::sleep(Duration::from_secs(2)).await;
-            },
-            "error" => anyhow::bail!("review session entered error phase"),
-            _ => {
-                idle_without_assistant_since = None;
-                tokio::time::sleep(Duration::from_secs(5)).await;
-            },
-        }
-    }
-    anyhow::bail!("review session timed out; last phase={last_phase}")
-}
-
-async fn conversation_snapshot(run_info: &RunInfo, session_id: &str) -> Result<Value> {
-    let url = format!(
-        "http://127.0.0.1:{}/api/sessions/{session_id}/conversation",
-        run_info.port
-    );
-    curl_json("GET", &url, None)
-}
-
-fn latest_session_error_message(session_id: &str) -> Option<String> {
-    let projects_dir = astrcode_dir().ok()?.join("projects");
-    let log_name = format!("session-{session_id}.jsonl");
-    let log_path = find_file_named(&projects_dir, &log_name, 6)?;
-    latest_error_from_session_log(&log_path)
-}
-
-fn find_file_named(root: &Path, file_name: &str, max_depth: usize) -> Option<PathBuf> {
-    if max_depth == 0 {
-        return None;
-    }
-    let entries = fs::read_dir(root).ok()?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.file_name().and_then(|name| name.to_str()) == Some(file_name) {
-            return Some(path);
-        }
-        if path.is_dir() {
-            if let Some(found) = find_file_named(&path, file_name, max_depth - 1) {
-                return Some(found);
-            }
-        }
-    }
-    None
-}
-
-fn latest_error_from_session_log(path: &Path) -> Option<String> {
-    let contents = fs::read_to_string(path).ok()?;
-    contents
-        .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .filter_map(|event| {
-            let payload = event.get("payload")?;
-            (payload.get("type").and_then(Value::as_str) == Some("error_occurred"))
-                .then(|| {
-                    payload
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .unwrap_or("unknown session error")
-                        .to_owned()
-                })
-        })
-        .next_back()
-}
-
-fn curl_json(method: &str, url: &str, payload: Option<&Value>) -> Result<Value> {
-    let mut payload_file = None;
-    let mut args = vec![
-        "-fsS".to_string(),
-        "-X".to_string(),
-        method.to_string(),
-    ];
-    if let Some(payload) = payload {
-        let mut file = tempfile::NamedTempFile::new()?;
-        serde_json::to_writer(file.as_file_mut(), payload)?;
-        file.as_file_mut().flush()?;
-        args.push("-H".into());
-        args.push("Content-Type: application/json".into());
-        args.push("--data-binary".into());
-        args.push(format!("@{}", file.path().display()));
-        payload_file = Some(file);
-    }
-    args.push(url.to_string());
-    let refs = args.iter().map(String::as_str).collect::<Vec<_>>();
-    let output = run_command("curl", &refs, None)?;
-    drop(payload_file);
-    if output.trim().is_empty() {
-        return Ok(Value::Null);
-    }
-    serde_json::from_str(&output).with_context(|| format!("parse curl JSON response from {url}"))
-}
-
-fn latest_assistant_text(snapshot: &Value) -> Option<String> {
-    snapshot
-        .get("blocks")?
-        .as_array()?
-        .iter()
-        .filter(|block| block.get("kind").and_then(Value::as_str) == Some("assistant"))
-        .filter_map(|block| block.get("text").and_then(Value::as_str))
-        .rfind(|text| !text.trim().is_empty())
-        .map(|text| text.trim().to_owned())
-}
-
-fn assistant_text_count(snapshot: &Value) -> usize {
-    snapshot
-        .get("blocks")
-        .and_then(Value::as_array)
-        .map(|blocks| {
-            blocks
-                .iter()
-                .filter(|block| block.get("kind").and_then(Value::as_str) == Some("assistant"))
-                .filter_map(|block| block.get("text").and_then(Value::as_str))
-                .filter(|text| !text.trim().is_empty())
-                .count()
-        })
-        .unwrap_or(0)
-}
-
-fn ensure_astrcode_run_info() -> Result<RunInfo> {
-    let path = astrcode_dir()?.join("run.json");
-    if !path.exists() {
-        let _ = run_command("systemctl", &["--user", "start", "astrcode.service"], None);
-        std::thread::sleep(Duration::from_secs(2));
-    }
-    let data = fs::read_to_string(&path)
-        .with_context(|| format!("read {}; is astrcode.service running?", path.display()))?;
-    serde_json::from_str(&data).with_context(|| format!("parse {}", path.display()))
-}
-
-fn gh_json<T: for<'de> Deserialize<'de>>(args: &[&str]) -> Result<T> {
+pub(crate) fn gh_json<T: for<'de> Deserialize<'de>>(args: &[&str]) -> Result<T> {
     let output = run_command("gh", args, None)?;
     serde_json::from_str(&output)
         .with_context(|| format!("parse gh output for gh {}", args.join(" ")))
 }
 
-fn ensure_gh_authenticated() -> Result<()> {
+pub(crate) fn ensure_gh_authenticated() -> Result<()> {
     run_command_with_timeout("gh", &["auth", "token"], None, poll_command_timeout())
         .map(|_| ())
         .context("gh is not authenticated or not available in PATH")
 }
 
-fn gh_json_with_timeout<T: for<'de> Deserialize<'de>>(args: &[&str], timeout: Duration) -> Result<T> {
+pub(crate) fn gh_json_with_timeout<T: for<'de> Deserialize<'de>>(
+    args: &[&str],
+    timeout: Duration,
+) -> Result<T> {
     let output = run_command_with_timeout("gh", args, None, timeout)?;
     serde_json::from_str(&output)
         .with_context(|| format!("parse gh output for gh {}", args.join(" ")))
 }
 
-fn gh_json_with_input<T: for<'de> Deserialize<'de>>(args: &[&str], input: &Path) -> Result<T> {
+pub(crate) fn gh_json_with_input<T: for<'de> Deserialize<'de>>(
+    args: &[&str],
+    input: &Path,
+) -> Result<T> {
     let mut full_args = args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
     full_args.push("--input".into());
     full_args.push(path_str(input)?.to_string());
@@ -4232,11 +4187,15 @@ fn gh_json_with_input<T: for<'de> Deserialize<'de>>(args: &[&str], input: &Path)
         .with_context(|| format!("parse gh output for gh {}", refs.join(" ")))
 }
 
-fn run_command(program: &str, args: &[&str], cwd: Option<&Path>) -> Result<String> {
+pub(crate) fn run_command(program: &str, args: &[&str], cwd: Option<&Path>) -> Result<String> {
     run_command_with_timeout(program, args, cwd, command_timeout())
 }
 
-fn run_checkout_command(program: &str, args: &[&str], cwd: Option<&Path>) -> Result<String> {
+pub(crate) fn run_checkout_command(
+    program: &str,
+    args: &[&str],
+    cwd: Option<&Path>,
+) -> Result<String> {
     retry_operation(
         &format!("{program} {}", args.join(" ")),
         CHECKOUT_COMMAND_ATTEMPTS,
@@ -4245,7 +4204,7 @@ fn run_checkout_command(program: &str, args: &[&str], cwd: Option<&Path>) -> Res
     )
 }
 
-fn retry_operation<T>(
+pub(crate) fn retry_operation<T>(
     description: &str,
     attempts: usize,
     retry_delay: Duration,
@@ -4274,7 +4233,7 @@ fn retry_operation<T>(
     }
 }
 
-fn run_command_with_timeout(
+pub(crate) fn run_command_with_timeout(
     program: &str,
     args: &[&str],
     cwd: Option<&Path>,
@@ -4291,7 +4250,7 @@ fn run_command_with_timeout(
     Ok(stdout.trim().to_owned())
 }
 
-fn command_output_with_timeout(
+pub(crate) fn command_output_with_timeout(
     program: &str,
     args: &[&str],
     cwd: Option<&Path>,
@@ -4339,7 +4298,7 @@ fn command_output_with_timeout(
     Ok((status.success(), stdout, stderr))
 }
 
-fn poll_command_timeout() -> Duration {
+pub(crate) fn poll_command_timeout() -> Duration {
     std::env::var("ASTRCODE_PR_REVIEW_AGENT_POLL_COMMAND_TIMEOUT_SECONDS")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
@@ -4348,7 +4307,7 @@ fn poll_command_timeout() -> Duration {
         .unwrap_or_else(|| Duration::from_secs(12))
 }
 
-fn checkout_command_timeout() -> Duration {
+pub(crate) fn checkout_command_timeout() -> Duration {
     std::env::var("ASTRCODE_PR_REVIEW_AGENT_CHECKOUT_COMMAND_TIMEOUT_SECONDS")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
@@ -4357,7 +4316,7 @@ fn checkout_command_timeout() -> Duration {
         .unwrap_or_else(|| Duration::from_secs(600))
 }
 
-fn command_timeout() -> Duration {
+pub(crate) fn command_timeout() -> Duration {
     std::env::var("ASTRCODE_PR_REVIEW_AGENT_COMMAND_TIMEOUT_SECONDS")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
@@ -4383,12 +4342,21 @@ fn related_github_context(trigger: &ReviewTrigger) -> Result<String> {
             if url.is_empty() || !seen.insert(url.clone()) {
                 continue;
             }
-            let number = item.get("number").and_then(Value::as_u64).unwrap_or_default();
+            let number = item
+                .get("number")
+                .and_then(Value::as_u64)
+                .unwrap_or_default();
             if kind == "PR" && number == trigger.pr.number {
                 continue;
             }
-            let title = item.get("title").and_then(Value::as_str).unwrap_or("untitled");
-            let state = item.get("state").and_then(Value::as_str).unwrap_or("unknown");
+            let title = item
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("untitled");
+            let state = item
+                .get("state")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
             let updated = item
                 .get("updatedAt")
                 .and_then(Value::as_str)
@@ -4453,7 +4421,7 @@ fn related_items_for_term(repo: &str, term: &str) -> Result<Vec<(&'static str, V
     Ok(items)
 }
 
-fn related_search_terms(trigger: &ReviewTrigger) -> Vec<String> {
+pub(crate) fn related_search_terms(trigger: &ReviewTrigger) -> Vec<String> {
     let mut terms = BTreeSet::new();
     for token in tokenize_search_text(&trigger.pr.title) {
         terms.insert(token);
@@ -4507,7 +4475,7 @@ fn is_low_value_search_term(token: &str) -> bool {
     )
 }
 
-fn relevant_memory(config: &Config, repo: &str, pr_number: u64) -> Result<String> {
+pub(crate) fn relevant_memory(config: &Config, repo: &str, pr_number: u64) -> Result<String> {
     let mut parts = Vec::new();
     let repo_index = repo_memory_index_path(config, repo)?;
     if repo_index.exists() {
@@ -4576,7 +4544,7 @@ fn relevant_memory(config: &Config, repo: &str, pr_number: u64) -> Result<String
     Ok(parts.join("\n\n").trim().to_owned())
 }
 
-fn append_memory(config: &Config, record: &ReviewRecord) -> Result<()> {
+pub(crate) fn append_memory(config: &Config, record: &ReviewRecord) -> Result<()> {
     let path = pr_memory_path(config, &record.repo, record.pr_number)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -4631,7 +4599,7 @@ fn append_repo_related_memory(config: &Config, record: &ReviewRecord) -> Result<
     Ok(())
 }
 
-fn append_run_log(config: &Config, record: &ReviewRecord) -> Result<()> {
+pub(crate) fn append_run_log(config: &Config, record: &ReviewRecord) -> Result<()> {
     let path = config.memory_dir_path()?.join("runs.jsonl");
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -4642,7 +4610,7 @@ fn append_run_log(config: &Config, record: &ReviewRecord) -> Result<()> {
     Ok(())
 }
 
-fn summarize_review(
+pub(crate) fn summarize_review(
     trigger: &ReviewTrigger,
     session_id: &str,
     published: &PublishedReview,
@@ -4687,7 +4655,7 @@ fn summarize_review(
     )
 }
 
-fn finding_summary(review: &str) -> String {
+pub(crate) fn finding_summary(review: &str) -> String {
     let lower = review.to_ascii_lowercase();
     if lower.contains("no issues") || review.contains("未发现") || review.contains("没有发现")
     {

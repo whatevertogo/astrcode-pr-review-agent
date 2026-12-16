@@ -123,6 +123,11 @@ pub(crate) fn summary(review: &ValidatedReview) -> String {
         .iter()
         .filter(|c| c.outcome == "observation")
         .count();
-    format!("\n全局复核已完成 · 已处置 {} 条候选：保留 {}，排除 {}，待核实 {}。重复候选可能对应同一最终问题。\n\n",
-        review.candidate_checks.len(), review.candidate_checks.len() - rejected - unresolved, rejected, unresolved)
+    format!(
+        "\n全局复核已完成 · 已处置 {} 条候选：保留 {}，排除 {}，待核实 {}。重复候选可能对应同一最终问题。\n\n",
+        review.candidate_checks.len(),
+        review.candidate_checks.len() - rejected - unresolved,
+        rejected,
+        unresolved
+    )
 }

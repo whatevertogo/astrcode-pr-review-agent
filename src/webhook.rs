@@ -1,60 +1,121 @@
-type HmacSha256 = Hmac<Sha256>;
+//! Async, cancellation-aware GitHub webhook HTTP listener with raw-body HMAC-SHA256 verification.
 
-pub fn spawn_webhook_server(config: Config) -> Result<()> {
+use std::{sync::Arc, time::Duration};
+
+use anyhow::{Context, Result};
+use hmac::{Hmac, Mac};
+use serde_json::Value;
+use sha2::Sha256;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::Semaphore,
+};
+use tokio_util::sync::CancellationToken;
+
+use crate::{
+    Config, QueuedWebhookEvent, STATUS_COMMENTED, STATUS_FAILED, STATUS_PENDING, State,
+    WebhookDelivery, is_repo_allowlisted, mention, now_epoch, pr_key,
+};
+
+pub(crate) type HmacSha256 = Hmac<Sha256>;
+
+const MAX_CONCURRENT_WEBHOOK_CONNECTIONS: usize = 32;
+const WEBHOOK_IO_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_WEBHOOK_REQUEST_BYTES: usize = 2_000_000;
+
+/// Bind the configured GitHub webhook listener if `webhook_enabled` and a webhook secret is
+/// available. Binding happens during `Extension::start` so address conflicts fail activation
+/// deterministically.
+pub(crate) async fn prepare_webhook_listener(
+    config: &Config,
+) -> Result<Option<(TcpListener, Arc<String>)>> {
     if !config.webhook_enabled {
-        return Ok(());
+        return Ok(None);
     }
-    let secret = match std::env::var(&config.webhook_secret_env) {
-        Ok(secret) if !secret.trim().is_empty() => secret,
-        _ => {
-            eprintln!(
-                "astrcode-pr-review-agent webhook disabled: {} is not set",
-                config.webhook_secret_env
-            );
-            return Ok(());
-        }
+    let Some(secret) = config.resolved_webhook_secret() else {
+        eprintln!(
+            "astrcode-pr-review-agent webhook disabled: neither inline webhookSecret nor {} is set",
+            config.webhook_secret_env
+        );
+        return Ok(None);
     };
     let listener = TcpListener::bind(&config.webhook_listen_addr)
+        .await
         .with_context(|| format!("bind webhook listener {}", config.webhook_listen_addr))?;
+    Ok(Some((listener, Arc::new(secret))))
+}
+
+/// Serve incoming GitHub webhook connections until `cancel` is triggered (e.g., on extension
+/// reload or shutdown), releasing the bound TCP socket immediately upon exit.
+pub(crate) async fn serve_webhook_listener(
+    listener: TcpListener,
+    config: Config,
+    secret: Arc<String>,
+    cancel: CancellationToken,
+) {
     let config = Arc::new(config);
-    let secret = Arc::new(secret);
-    std::thread::spawn(move || {
-        for connection in listener.incoming() {
-            let config = Arc::clone(&config);
-            let secret = Arc::clone(&secret);
-            match connection {
-                Ok(stream) => {
-                    std::thread::spawn(move || {
-                        if let Err(error) = handle_webhook_connection(stream, &config, &secret) {
-                            eprintln!("astrcode-pr-review-agent webhook request failed: {error:#}");
-                        }
-                    });
-                }
-                Err(error) => eprintln!("astrcode-pr-review-agent webhook accept failed: {error}"),
+    let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_WEBHOOK_CONNECTIONS));
+
+    loop {
+        let accepted = tokio::select! {
+            () = cancel.cancelled() => break,
+            accepted = listener.accept() => accepted,
+        };
+        let (stream, _) = match accepted {
+            Ok(pair) => pair,
+            Err(error) => {
+                eprintln!("astrcode-pr-review-agent webhook accept failed: {error}");
+                continue;
             }
+        };
+        let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
+            eprintln!(
+                "astrcode-pr-review-agent webhook dropping connection: concurrency limit reached"
+            );
+            continue;
+        };
+        let config = Arc::clone(&config);
+        let secret = Arc::clone(&secret);
+        tokio::spawn(async move {
+            let _permit = permit;
+            if let Err(error) = handle_webhook_connection(stream, config, secret).await {
+                eprintln!("astrcode-pr-review-agent webhook request failed: {error:#}");
+            }
+        });
+    }
+}
+
+async fn handle_webhook_connection(
+    mut stream: TcpStream,
+    config: Arc<Config>,
+    secret: Arc<String>,
+) -> Result<()> {
+    let request = tokio::time::timeout(WEBHOOK_IO_TIMEOUT, read_http_request(&mut stream))
+        .await
+        .context("webhook request read timed out")??;
+
+    let response = tokio::task::spawn_blocking(move || {
+        match enqueue_webhook_request(&config, &secret, &request) {
+            Ok(message) => http_response(202, "Accepted", &message),
+            Err(error) => http_response(error.status, error.reason, &error.message),
         }
-    });
+    })
+    .await
+    .context("webhook request worker panicked")?;
+
+    tokio::time::timeout(WEBHOOK_IO_TIMEOUT, stream.write_all(response.as_bytes()))
+        .await
+        .context("webhook response write timed out")??;
     Ok(())
 }
 
-fn handle_webhook_connection(mut stream: TcpStream, config: &Config, secret: &str) -> Result<()> {
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-    let request = read_http_request(&mut stream)?;
-    let response = match enqueue_webhook_request(config, secret, &request) {
-        Ok(message) => http_response(202, "Accepted", &message),
-        Err(error) => http_response(error.status, error.reason, &error.message),
-    };
-    stream.write_all(response.as_bytes())?;
-    Ok(())
-}
-
-fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest> {
+async fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest> {
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 4096];
     let mut header_end = None;
     loop {
-        let read = stream.read(&mut chunk)?;
+        let read = stream.read(&mut chunk).await?;
         if read == 0 {
             break;
         }
@@ -63,12 +124,15 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest> {
             header_end = find_header_end(&buffer);
         }
         if let Some(end) = header_end {
-            let headers = parse_headers(&buffer[..end])?;
+            let headers = parse_headers(&buffer[..end]);
             let content_length = headers
                 .iter()
                 .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
                 .and_then(|(_, value)| value.parse::<usize>().ok())
                 .unwrap_or(0);
+            if end + 4 + content_length > MAX_WEBHOOK_REQUEST_BYTES {
+                anyhow::bail!("webhook request exceeds 2MB");
+            }
             if buffer.len() >= end + 4 + content_length {
                 let body = buffer[end + 4..end + 4 + content_length].to_vec();
                 let first_line = String::from_utf8_lossy(&buffer[..end])
@@ -83,14 +147,14 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest> {
                 });
             }
         }
-        if buffer.len() > 2_000_000 {
+        if buffer.len() > MAX_WEBHOOK_REQUEST_BYTES {
             anyhow::bail!("webhook request exceeds 2MB");
         }
     }
     anyhow::bail!("incomplete webhook request")
 }
 
-fn enqueue_webhook_request(
+pub(crate) fn enqueue_webhook_request(
     config: &Config,
     secret: &str,
     request: &HttpRequest,
@@ -127,7 +191,7 @@ fn enqueue_webhook_request(
         .map_err(|error| WebhookHttpError::new(500, "Internal Server Error", error.to_string()))
 }
 
-fn enqueue_webhook_payload(
+pub(crate) fn enqueue_webhook_payload(
     config: &Config,
     event: &str,
     delivery_id: &str,
@@ -150,14 +214,12 @@ fn enqueue_webhook_payload(
                 .as_u64()
                 .context("missing comment ID")?,
         };
-        // Receipt happens independently of the executor lock. The webhook envelope remains
-        // durable as well if validation or the HTTP response fails.
         return Ok(mention::receive(config, &target, "webhook", false)?.to_string());
     }
     Ok("queued in durable webhook inbox".into())
 }
 
-fn enqueue_webhook_payload_into_state(
+pub(crate) fn enqueue_webhook_payload_into_state(
     config: &Config,
     state: &mut State,
     event: &str,
@@ -216,11 +278,11 @@ fn enqueue_webhook_payload_into_state(
     })
 }
 
-fn import_spooled_webhook_events(config: &Config, state: &mut State) -> Result<usize> {
+pub(crate) fn import_spooled_webhook_events(config: &Config, state: &mut State) -> Result<usize> {
     mention::import_webhooks(config, state)
 }
 
-fn enqueue_pull_request_webhook(
+pub(crate) fn enqueue_pull_request_webhook(
     config: &Config,
     state: &mut State,
     delivery_id: &str,
@@ -379,7 +441,7 @@ fn mark_delivery_failed(state: &mut State, delivery_id: &str, message: String) {
     }
 }
 
-fn verify_webhook_signature(secret: &str, body: &[u8], signature: &str) -> bool {
+pub(crate) fn verify_webhook_signature(secret: &str, body: &[u8], signature: &str) -> bool {
     let Some(hex) = signature.trim().strip_prefix("sha256=") else {
         return false;
     };
@@ -419,30 +481,30 @@ fn find_header_end(buffer: &[u8]) -> Option<usize> {
     buffer.windows(4).position(|window| window == b"\r\n\r\n")
 }
 
-fn parse_headers(bytes: &[u8]) -> Result<Vec<(String, String)>> {
+fn parse_headers(bytes: &[u8]) -> Vec<(String, String)> {
     let text = String::from_utf8_lossy(bytes);
-    Ok(text
-        .lines()
+    text.lines()
         .skip(1)
         .filter_map(|line| {
             let (name, value) = line.split_once(':')?;
             Some((name.trim().to_owned(), value.trim().to_owned()))
         })
-        .collect())
+        .collect()
 }
 
 fn http_response(status: u16, reason: &str, body: &str) -> String {
     format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: text/plain; \
+         charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         body.len(),
         body
     )
 }
 
-struct HttpRequest {
-    first_line: String,
-    headers: Vec<(String, String)>,
-    body: Vec<u8>,
+pub(crate) struct HttpRequest {
+    pub(crate) first_line: String,
+    pub(crate) headers: Vec<(String, String)>,
+    pub(crate) body: Vec<u8>,
 }
 
 impl HttpRequest {
@@ -455,10 +517,10 @@ impl HttpRequest {
 }
 
 #[derive(Debug)]
-struct WebhookHttpError {
-    status: u16,
-    reason: &'static str,
-    message: String,
+pub(crate) struct WebhookHttpError {
+    pub(crate) status: u16,
+    pub(crate) reason: &'static str,
+    pub(crate) message: String,
 }
 
 impl WebhookHttpError {
@@ -468,5 +530,34 @@ impl WebhookHttpError {
             reason,
             message: message.into(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn webhook_listener_releases_port_immediately_on_cancellation() {
+        let config = Config {
+            webhook_enabled: true,
+            webhook_listen_addr: "127.0.0.1:0".into(),
+            webhook_secret: Some("test-webhook-secret-12345".into()),
+            ..Config::default()
+        };
+        let (listener, secret) = prepare_webhook_listener(&config).await.unwrap().unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cancel = CancellationToken::new();
+        let task_cancel = cancel.clone();
+        let handle = tokio::spawn(async move {
+            serve_webhook_listener(listener, config, secret, task_cancel).await;
+        });
+
+        cancel.cancel();
+        handle.await.unwrap();
+
+        // Port must be re-bindable immediately after cancellation (clean reload invariant).
+        let rebound = TcpListener::bind(addr).await;
+        assert!(rebound.is_ok(), "port {addr} was not released on cancel");
     }
 }

@@ -1,4 +1,10 @@
-fn validate_review_output(
+use std::collections::BTreeSet;
+
+use serde::Deserialize;
+
+use crate::*;
+
+pub(crate) fn validate_review_output(
     config: &Config,
     output: &ReviewBotOutput,
     context: &ReviewContext,
@@ -123,7 +129,7 @@ fn validate_finding(
     Ok(validated)
 }
 
-fn validate_finding_fields(
+pub(crate) fn validate_finding_fields(
     finding: &ReviewFinding,
     kind: FindingKind,
     index: usize,
@@ -211,7 +217,7 @@ fn required_field(
         .ok_or_else(|| Box::new(unplaced_from_raw(finding, format!("missing {name}"))))
 }
 
-fn normalize_priority(value: &str) -> Option<String> {
+pub(crate) fn normalize_priority(value: &str) -> Option<String> {
     match value.trim().to_ascii_uppercase().as_str() {
         "P0" | "[P0]" => Some("P0".into()),
         "P1" | "[P1]" => Some("P1".into()),
@@ -221,7 +227,7 @@ fn normalize_priority(value: &str) -> Option<String> {
     }
 }
 
-fn normalize_confidence(value: &str) -> Option<String> {
+pub(crate) fn normalize_confidence(value: &str) -> Option<String> {
     match value.trim().to_ascii_lowercase().as_str() {
         "high" | "高" => Some("high".into()),
         "medium" | "med" | "中" => Some("medium".into()),
@@ -230,7 +236,7 @@ fn normalize_confidence(value: &str) -> Option<String> {
     }
 }
 
-fn priority_rank(priority: &str) -> u8 {
+pub(crate) fn priority_rank(priority: &str) -> u8 {
     match priority {
         "P0" => 0,
         "P1" => 1,
@@ -240,7 +246,7 @@ fn priority_rank(priority: &str) -> u8 {
     }
 }
 
-fn confidence_rank(confidence: &str) -> u8 {
+pub(crate) fn confidence_rank(confidence: &str) -> u8 {
     match confidence {
         "high" => 0,
         "medium" => 1,
@@ -282,7 +288,10 @@ fn unplaced_from_raw(finding: &ReviewFinding, reason: String) -> UnplacedFinding
     }
 }
 
-fn unplaced_from_validated(finding: ValidatedFinding, reason: String) -> UnplacedFinding {
+pub(crate) fn unplaced_from_validated(
+    finding: ValidatedFinding,
+    reason: String,
+) -> UnplacedFinding {
     let kind = finding.kind.as_str().to_owned();
     let side = finding.side.as_github().to_owned();
     UnplacedFinding {
@@ -296,7 +305,9 @@ fn unplaced_from_validated(finding: ValidatedFinding, reason: String) -> Unplace
         reason,
     }
 }
-fn deserialize_contract_notes<'de, D>(deserializer: D) -> std::result::Result<Vec<String>, D::Error>
+pub(crate) fn deserialize_contract_notes<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Vec<String>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
