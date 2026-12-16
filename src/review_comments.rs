@@ -62,10 +62,9 @@ pub(crate) fn observation(observation: &ReviewObservation) -> String {
             .as_deref()
             .map(str::trim)
             .filter(|text| !text.is_empty())
+            && seen.insert(text)
         {
-            if seen.insert(text) {
-                field(&mut body, label, text);
-            }
+            field(&mut body, label, text);
         }
     }
     body

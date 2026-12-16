@@ -212,10 +212,11 @@ mod tests {
         let cohorts = plan(&config, &context, 100).unwrap();
         assert_eq!(cohorts.len(), 2);
         assert_eq!(cohorts.iter().map(|s| s.files.len()).sum::<usize>(), 6);
-        assert!(cohorts.iter().all(|s| s
-            .files
-            .iter()
-            .all(|f| { is_docs_path(&f.path) == is_docs_path(&s.files[0].path) })));
+        assert!(cohorts.iter().all(|s| {
+            s.files
+                .iter()
+                .all(|f| is_docs_path(&f.path) == is_docs_path(&s.files[0].path))
+        }));
         let patch = format!(
             "--- file: large.rs\n@@ -1,20 +1,20 @@\n{}@@ -40,5 +40,5 @@\n{}",
             (1..=20)

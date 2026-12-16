@@ -10,8 +10,32 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import time
+import tomllib
+
+
+def to_snake_case_policy(raw_policy: dict) -> dict:
+    """Normalize extension keys to snake_case so both legacy baseline and v0.2+ binaries load identically."""
+    normalized = {}
+    for key, value in raw_policy.items():
+        snake_key = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", key).lower()
+        normalized[snake_key] = value
+    return normalized
+
+
+def load_installed_policy(astrcode_home: Path, resident: Path) -> dict:
+    host_toml = astrcode_home / "config.toml"
+    if host_toml.is_file():
+        parsed = tomllib.loads(host_toml.read_text(encoding="utf-8"))
+        section = parsed.get("extensions", {}).get("astrcode-pr-review-agent")
+        if isinstance(section, dict) and section:
+            return to_snake_case_policy(section)
+    legacy_json = resident / "config.json"
+    if legacy_json.is_file():
+        return to_snake_case_policy(json.loads(legacy_json.read_text(encoding="utf-8")))
+    return {}
 
 
 def digest(path):
@@ -37,13 +61,15 @@ def main():
         raise ValueError("duplicate frozen samples")
     root = args.root.resolve()
     root.mkdir(parents=True, exist_ok=args.resume)
-    resident = Path.home() / ".astrcode/pr-review-agent"
+    astrcode_home = Path.home() / ".astrcode"
+    resident = astrcode_home / "pr-review-agent"
+    resident.mkdir(parents=True, exist_ok=True)
     git_config = Path.home() / ".gitconfig"
     original_git_config = git_config.read_bytes() if git_config.exists() else None
     test_rewrite = b"x-access-token:test-token@github.com"
     if original_git_config and test_rewrite in original_git_config:
         raise RuntimeError("host has an invalid test-token Git rewrite; do not start comparison")
-    policy = json.loads((resident / "config.json").read_text())
+    policy = load_installed_policy(astrcode_home, resident)
     # Do not run repository-wide deterministic builds while preparing snapshots.
     # Model tool calls still need separate auditing; this is not an execution sandbox.
     policy["deterministic_checks_enabled"] = False

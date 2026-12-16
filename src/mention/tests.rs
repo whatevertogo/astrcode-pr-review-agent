@@ -1,4 +1,5 @@
 use super::*;
+use fs2::FileExt;
 
 fn comment(author: &str, body: &str) -> IssueComment {
     serde_json::from_value(json!({"id":5805056057u64,"user":{"login":author},"body":body,"html_url":"https://github.com/AstrBotDevs/AstrBot/pull/10194#issuecomment-5805056057"})).unwrap()

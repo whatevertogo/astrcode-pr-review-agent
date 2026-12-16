@@ -9,7 +9,59 @@ import shutil
 import signal
 import subprocess
 import time
+import tomllib
 import urllib.request
+
+
+def load_installed_extension_config(home: Path) -> dict:
+    host_toml = home / ".astrcode/config.toml"
+    if host_toml.is_file():
+        parsed = tomllib.loads(host_toml.read_text(encoding="utf-8"))
+        section = parsed.get("extensions", {}).get("astrcode-pr-review-agent")
+        if isinstance(section, dict):
+            return dict(section)
+    legacy_json = home / ".astrcode/pr-review-agent/config.json"
+    if legacy_json.is_file():
+        return json.loads(legacy_json.read_text(encoding="utf-8"))
+    return {}
+
+
+def format_toml_value(value) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return str(value)
+    if isinstance(value, str):
+        return json.dumps(value)
+    if isinstance(value, list):
+        return "[" + ", ".join(format_toml_value(item) for item in value) + "]"
+    raise TypeError(f"unsupported TOML value in smoke config: {value!r}")
+
+
+def write_staging_host_config(source_toml: Path, dest_toml: Path, extension_cfg: dict) -> None:
+    raw_text = source_toml.read_text(encoding="utf-8")
+    parsed = tomllib.loads(raw_text)
+    lines = []
+    skip_section = False
+    for line in raw_text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            header = stripped[1:-1].strip().strip('"')
+            skip_section = (
+                header == "extensions.astrcode-pr-review-agent"
+                or header == 'extensions."astrcode-pr-review-agent"'
+                or header.startswith("extensions.astrcode-pr-review-agent.")
+            )
+        if not skip_section:
+            lines.append(line)
+    merged = dict(parsed.get("extensions", {}).get("astrcode-pr-review-agent", {}))
+    merged.update(extension_cfg)
+    lines.append("")
+    lines.append('[extensions."astrcode-pr-review-agent"]')
+    for key, value in merged.items():
+        if value is not None:
+            lines.append(f"{key} = {format_toml_value(value)}")
+    dest_toml.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def main():
@@ -26,16 +78,21 @@ def main():
     astrcode = root / ".astrcode"
     extension = astrcode / "extensions/astrcode-pr-review-agent"
     extension.mkdir(parents=True)
-    shutil.copy2(home / ".astrcode/config.toml", astrcode / "config.toml")
     shutil.copy2(args.binary, extension / "astrcode-pr-review-agent")
     (extension / "extension.json").write_text(json.dumps({
         "extension_id": "astrcode-pr-review-agent", "protocol": {"s5r": "3.0"},
         "command": ["./astrcode-pr-review-agent", "s5r"]}))
     data = astrcode / "pr-review-agent"
     data.mkdir()
-    config = json.loads((home / ".astrcode/pr-review-agent/config.json").read_text())
-    config.update(worktree_dir=str(args.worktree.resolve()), webhook_enabled=False,
-                  memory_dir=str(data / "memory"))
+    config = load_installed_extension_config(home)
+    for legacy_key in ("worktree_dir", "webhook_enabled", "memory_dir"):
+        config.pop(legacy_key, None)
+    config.update(
+        worktreeDir=str(args.worktree.resolve()),
+        webhookEnabled=False,
+        memoryDir=str(data / "memory"),
+    )
+    write_staging_host_config(home / ".astrcode/config.toml", astrcode / "config.toml", config)
     (data / "config.json").write_text(json.dumps(config))
     original = (home / ".gitconfig").read_bytes()
     sentinel = root / "gitconfig.sentinel"
@@ -85,13 +142,27 @@ def main():
                     events.extend(json.loads(line).get("payload", {}) for line in path.read_text().splitlines())
                 tool_completed = False
                 for event in events:
+                    event_type = event.get("type")
                     result = event.get("result", {})
-                    if (event.get("type") == "tool_call_completed"
+                    is_settled_tool = (
+                        (event_type == "tool_call_settled" and event.get("outcome") == "completed")
+                        or event_type == "tool_call_completed"
+                    )
+                    if (is_settled_tool
                             and not result.get("is_error", True)
                             and result.get("metadata", {}).get("exitCode") == 0
                             and "ISOLATION_CONTRACT_OK\n" in result.get("content", "")):
                         tool_completed = True
-                    if event.get("type") == "assistant_message_completed" and tool_completed:
+                    outcome = event.get("outcome")
+                    is_completed_turn = (
+                        event_type == "assistant_message_completed"
+                        or (
+                            event_type in ("assistant_message", "assistant_attempt_settled")
+                            and isinstance(outcome, dict)
+                            and outcome.get("type") == "completed"
+                        )
+                    )
+                    if is_completed_turn and tool_completed:
                         completed = True
                 if completed:
                     break

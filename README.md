@@ -13,13 +13,14 @@ analysis.
 ## Features
 
 - Runs the serial model queue every 5 seconds by default; independent discovery workers keep receiving comments during long reviews.
+- Connects to live AstrCode daemons via `daemon.lock` + `endpoint.json`, drives turns through pooled async HTTP + SSE `/api/sessions/{id}/stream` (holding a daemon lease on `ManagedByLeases` servers and waking immediately on turn settlement).
 - Reacts to PR comments that mention the configured account, for example
   `@whatevertogo review it`.
 - Automatically reviews newly discovered open PRs once, without replaying all
   existing PRs on first startup.
 - Uses isolated sessions for review stages, sharing at most 8 KB of source-anchored contracts and prior candidates instead of investigation histories; ordinary PR conversations retain their persistent session.
-- Defaults new configurations to a quality-first pipeline: file shards, candidate/global verification, and a deterministic report.
-- Preserves `coverage_first` for existing configurations and paired baseline evaluation.
+- Defaults new configurations to a quality-first pipeline: byte-identical shared PR prompt prefix across shards and global adjudication for LLM prompt cache hits, a single-shard unified review/adjudication fast-path, wave-bounded concurrent shard execution (`maxConcurrentShards`, default `3`), and a deterministic report.
+- Preserves `coverage_first` for existing configurations and paired baseline evaluation (skipping the extra orientation pass on live single-shard reviews).
 - Embeds review instructions from `prompts/` at compile time; no separate remote
   `reviewnow` skill directory is required.
 - Validates findings against GitHub diff lines and posts inline review comments
@@ -65,34 +66,44 @@ Activate updates through the host extension reload endpoint (`POST /api/extensio
 
 ## Configuration
 
-The plugin creates and reads:
-
-```text
-~/.astrcode/pr-review-agent/config.json
-```
+Configure the extension under `[extensions.astrcode-pr-review-agent]` in
+`~/.astrcode/config.toml` (or through the host configuration endpoints
+`GET/POST /api/extensions/astrcode-pr-review-agent/config`, which redact inline
+webhook secrets). Existing deployments without that section fall back read-only
+to `~/.astrcode/pr-review-agent/config.json`, and snake_case field aliases remain
+accepted.
 
 Important defaults:
 
-```json
-{
-  "github_user": "whatevertogo",
-  "repos": ["VitaDynamics/Vvbot", "whatevertogo/astrcodey"],
-  "mention_repos": ["VitaDynamics/Vvbot", "whatevertogo/astrcodey"],
-  "trusted_comment_authors": ["whatevertogo", "catDforD", "letr007", "united-pooh", "Soulter"],
-  "mention": "@whatevertogo",
-  "poll_interval_seconds": 5,
-  "webhook_enabled": false,
-  "auto_review_new_prs": true,
-  "auto_review_bootstrap_existing_open_prs": false,
-  "review_pipeline": "quality_first",
-  "max_review_passes_per_pr": 16,
-  "max_inline_comments": 12,
-  "inline_priority_max": "P2",
-  "nitpick_inline_priority_max": "P3",
-  "memory_dir": "~/.astrcode/pr-review-agent/memory",
-  "worktree_dir": "~/.astrcode/pr-review-agent/worktrees"
-}
+```toml
+[extensions.astrcode-pr-review-agent]
+githubUser = "whatevertogo"
+repos = ["VitaDynamics/Vvbot", "whatevertogo/astrcodey"]
+mentionRepos = ["VitaDynamics/Vvbot", "whatevertogo/astrcodey"]
+trustedCommentAuthors = ["whatevertogo", "catDforD", "letr007", "united-pooh", "Soulter"]
+mention = "@whatevertogo"
+pollIntervalSeconds = 5
+webhookEnabled = false
+webhookBind = "127.0.0.1:4190"
+webhookSecretEnv = "ASTRCODE_PR_REVIEW_WEBHOOK_SECRET"
+autoReviewNewPrs = true
+autoReviewBootstrapExistingOpenPrs = false
+reviewPipeline = "quality_first"
+maxReviewPassesPerPr = 16
+maxConcurrentShards = 3
+maxInlineComments = 12
+inlinePriorityMax = "P2"
+nitpickInlinePriorityMax = "P3"
+memoryDir = "~/.astrcode/pr-review-agent/memory"
+worktreeDir = "~/.astrcode/pr-review-agent/worktrees"
 ```
+
+When `webhookSecret` is set inline (including `"env:<VAR>"`) it takes precedence
+over `webhookSecretEnv`. The extension also exposes authenticated HTTP management
+routes on the AstrCode server:
+
+- `GET /api/extensions/astrcode-pr-review-agent/status`
+- `POST /api/extensions/astrcode-pr-review-agent/enqueue` (`{"commentUrl": "...", "dryRun": false}`)
 
 The quality-first pipeline publishes only confirmed, high-confidence P0–P2
 findings. Advisory, lower-confidence, and overflow findings remain in the folded
@@ -110,8 +121,10 @@ The overall GitHub diff endpoint is not required, so its large-diff line limit
 does not prevent file discovery. Literal JSON/code objects inside tagged evidence
 are not accepted as empty review results.
 
-The s5r tool-input hook wraps shell/bash calls from sessions rooted under the
-configured PR worktree directory with a fresh temporary Git global config.
+The s5r tool-input hook targets `shell` and `bash` calls from sessions rooted
+under the configured PR worktree directory and wraps them (`bash` on POSIX/WSL,
+`pwsh` on Windows via `astrcode_extension_sdk::shell::resolve_shell()`) with a
+fresh temporary Git global config.
 Existing host settings are included for reads; ordinary `git config --global`
 writes cannot persist across tool calls or change the host config. Explicit
 `--global` reads need `--includes` to inspect inherited values. Normal sessions
@@ -342,7 +355,7 @@ part of the cache identity; changed inputs invalidate stage reuse.
   and head must still match. Reusing the same run directory replays successful
   stages and reconciles GitHub markers before posting missing comments.
 
-Artifacts are `result.json` (`ReviewRunResult`, schema version 3), `report.md`,
+Artifacts are `result.json` (`ReviewRunResult`, schema version 4), `report.md`,
 `stages.json`, prompts/responses, and archived session logs. Each stage receipt
 includes its session, input identity, completion/failure and actual usage.
 Failed/retried attempts remain accounted for. Provider usage, estimates, missing
@@ -380,25 +393,27 @@ be adjudicated against source before interpreting counts as precision or recall.
 
 ## Requirements
 
-- Astrcodey with s5r extension support.
+- Astrcodey `>= 0.5.1` (`s5r` 3.0 worker runtime, `daemon.lock` + `endpoint.json` discovery, Event Format v3).
 - `gh` authenticated as the GitHub account that should publish reviews.
 - Network access to GitHub and to the local Astrcode server.
-- A working Rust toolchain for building from source.
+- A working Rust toolchain (`rustc >= 1.89`, Rust 2024 edition) for building from source.
 
 ## Memory Layout
 
 ```text
-~/.astrcode/pr-review-agent/
-  config.json
-  state.json
-  run.lock
-  memory/
-    runs.jsonl
-    repos/
-      owner__repo/
-        index.md
-        pr-123.md
-  worktrees/
+~/.astrcode/
+  config.toml                  # [extensions.astrcode-pr-review-agent]
+  pr-review-agent/
+    config.json                # optional legacy read-only fallback
+    state.json
+    run.lock
+    memory/
+      runs.jsonl
+      repos/
+        owner__repo/
+          index.md
+          pr-123.md
+    worktrees/
 ```
 
 Memory records session IDs, reviewed ranges, posted finding fingerprints,

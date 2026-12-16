@@ -1,3 +1,19 @@
+//! Status rendering, durable state persistence, and per-repository memory path layout.
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+use anyhow::{Context, Result};
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use crate::{
+    Config, STATE_VERSION, STATUS_FAILED, STATUS_PENDING, STATUS_RUNNING, State, agent_dir,
+    mention, state_path, verification_summary,
+};
+
 pub fn status_text(config: &Config) -> Result<String> {
     ensure_layout(config)?;
     let state = load_state()?;
@@ -13,7 +29,7 @@ pub fn status_text(config: &Config) -> Result<String> {
     let last_delivery = state
         .webhook_deliveries
         .values()
-        .last()
+        .next_back()
         .map(|delivery| {
             format!(
                 "{} {} {:?}: {}",
@@ -76,9 +92,9 @@ pub fn status_text(config: &Config) -> Result<String> {
         "astrcode-pr-review-agent\nrepos: {}\nmention: {}\nwebhook: {} {}\nwebhook queue: \
          {queued_events}\nlast delivery: {last_delivery}\nprocessed comments: {processed}\nauto \
          PR reviews: {auto_reviews}\nseen open PRs: {seen_open_prs}\nauto baseline repos: \
-         {baselined_repos}\ntracked PR sessions: {}\npending: {pending}\noldest pending: {oldest_pending}\nrunning: \
-         {running}\nfailed: {failed}\nlast run: {last}\nlast deterministic checks: \
-         {deterministic}\nmemory: {}\nworktrees: {}\n{}",
+         {baselined_repos}\ntracked PR sessions: {}\npending: {pending}\noldest pending: \
+         {oldest_pending}\nrunning: {running}\nfailed: {failed}\nlast run: {last}\nlast \
+         deterministic checks: {deterministic}\nmemory: {}\nworktrees: {}\n{}",
         config.repos.join(", "),
         config.mention,
         if config.webhook_enabled {
@@ -94,7 +110,59 @@ pub fn status_text(config: &Config) -> Result<String> {
     ))
 }
 
-fn ensure_layout(config: &Config) -> Result<()> {
+pub(crate) fn status_json(config: &Config) -> Result<Value> {
+    ensure_layout(config)?;
+    let state = load_state()?;
+    let pending = state
+        .processed_comments
+        .values()
+        .filter(|entry| entry.status == STATUS_PENDING)
+        .count()
+        + state
+            .auto_pr_reviews
+            .values()
+            .filter(|entry| entry.status == STATUS_PENDING)
+            .count();
+    let running = state
+        .processed_comments
+        .values()
+        .filter(|entry| entry.status == STATUS_RUNNING)
+        .count()
+        + state
+            .auto_pr_reviews
+            .values()
+            .filter(|entry| entry.status == STATUS_RUNNING)
+            .count();
+    let failed = state
+        .processed_comments
+        .values()
+        .filter(|entry| entry.status == STATUS_FAILED)
+        .count()
+        + state
+            .auto_pr_reviews
+            .values()
+            .filter(|entry| entry.status == STATUS_FAILED)
+            .count();
+    Ok(json!({
+        "githubUser": config.github_user,
+        "repos": config.repos,
+        "mention": config.mention,
+        "reviewPipeline": config.review_pipeline,
+        "maxConcurrentShards": config.max_concurrent_shards,
+        "webhookEnabled": config.webhook_enabled,
+        "webhookListenAddr": config.webhook_listen_addr,
+        "processedComments": state.processed_comments.len(),
+        "autoPrReviews": state.auto_pr_reviews.len(),
+        "trackedSessions": state.pr_sessions.len(),
+        "pending": pending,
+        "running": running,
+        "failed": failed,
+        "lastRun": state.last_run,
+        "summaryText": status_text(config)?,
+    }))
+}
+
+pub(crate) fn ensure_layout(config: &Config) -> Result<()> {
     fs::create_dir_all(agent_dir()?)?;
     fs::create_dir_all(config.memory_dir_path()?)?;
     fs::create_dir_all(config.worktree_dir_path()?)?;
@@ -107,7 +175,7 @@ fn ensure_layout(config: &Config) -> Result<()> {
     Ok(())
 }
 
-fn load_state() -> Result<State> {
+pub(crate) fn load_state() -> Result<State> {
     let path = state_path()?;
     if !path.exists() {
         return Ok(State {
@@ -128,33 +196,26 @@ fn load_state() -> Result<State> {
     Ok(state)
 }
 
-fn save_state(state: &State) -> Result<()> {
+pub(crate) fn save_state(state: &State) -> Result<()> {
     let path = state_path()?;
     write_json_pretty(&path, state)
 }
 
-fn write_json_pretty<T: Serialize>(path: &Path, value: &T) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let parent = path.parent().context("JSON path needs parent")?;
-    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-    serde_json::to_writer_pretty(&mut tmp, value)?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(path)?;
-    fs::File::open(parent)?.sync_all()?;
-    Ok(())
+pub(crate) fn write_json_pretty<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    let serialized = serde_json::to_string_pretty(value)?;
+    astrcode_extension_sdk::hostpaths::write_file_atomic(path, &serialized)
+        .with_context(|| format!("write {}", path.display()))
 }
 
-fn processed_key(repo: &str, pr_number: u64, comment_id: u64) -> String {
+pub(crate) fn processed_key(repo: &str, pr_number: u64, comment_id: u64) -> String {
     format!("{}:{comment_id}", pr_key(repo, pr_number))
 }
 
-fn pr_key(repo: &str, pr_number: u64) -> String {
+pub(crate) fn pr_key(repo: &str, pr_number: u64) -> String {
     format!("{repo}#{pr_number}")
 }
 
-fn pr_memory_path(config: &Config, repo: &str, pr_number: u64) -> Result<PathBuf> {
+pub(crate) fn pr_memory_path(config: &Config, repo: &str, pr_number: u64) -> Result<PathBuf> {
     Ok(config
         .memory_dir_path()?
         .join("repos")
@@ -162,7 +223,7 @@ fn pr_memory_path(config: &Config, repo: &str, pr_number: u64) -> Result<PathBuf
         .join(format!("pr-{pr_number}.md")))
 }
 
-fn repo_memory_index_path(config: &Config, repo: &str) -> Result<PathBuf> {
+pub(crate) fn repo_memory_index_path(config: &Config, repo: &str) -> Result<PathBuf> {
     Ok(config
         .memory_dir_path()?
         .join("repos")
@@ -170,7 +231,7 @@ fn repo_memory_index_path(config: &Config, repo: &str) -> Result<PathBuf> {
         .join("index.md"))
 }
 
-fn repo_related_memory_path(config: &Config, repo: &str) -> Result<PathBuf> {
+pub(crate) fn repo_related_memory_path(config: &Config, repo: &str) -> Result<PathBuf> {
     Ok(config
         .memory_dir_path()?
         .join("repos")
@@ -178,57 +239,6 @@ fn repo_related_memory_path(config: &Config, repo: &str) -> Result<PathBuf> {
         .join("related.md"))
 }
 
-fn repo_key(repo: &str) -> String {
+pub(crate) fn repo_key(repo: &str) -> String {
     repo.replace('/', "__")
-}
-
-fn path_str(path: &Path) -> Result<&str> {
-    path.to_str()
-        .with_context(|| format!("path is not valid UTF-8: {}", path.display()))
-}
-
-fn expand_home(input: &str) -> Result<PathBuf> {
-    if let Some(rest) = input.strip_prefix("~/") {
-        return Ok(home_dir()?.join(rest));
-    }
-    Ok(PathBuf::from(input))
-}
-
-tokio::task_local! {
-    static RUN_DATA_DIR: PathBuf;
-}
-
-fn agent_dir() -> Result<PathBuf> {
-    if let Ok(path) = RUN_DATA_DIR.try_with(Clone::clone) {
-        return Ok(path);
-    }
-    if let Some(path) = std::env::var_os("ASTRCODE_PR_REVIEW_AGENT_DATA_DIR") {
-        return Ok(PathBuf::from(path));
-    }
-    Ok(astrcode_dir()?.join("pr-review-agent"))
-}
-
-fn astrcode_dir() -> Result<PathBuf> {
-    Ok(home_dir()?.join(".astrcode"))
-}
-
-fn state_path() -> Result<PathBuf> {
-    Ok(agent_dir()?.join("state.json"))
-}
-
-fn webhook_spool_path() -> Result<PathBuf> {
-    Ok(agent_dir()?.join("webhook-events.jsonl"))
-}
-
-fn home_dir() -> Result<PathBuf> {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .context("HOME is not set")
-}
-
-fn now_epoch() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
 }

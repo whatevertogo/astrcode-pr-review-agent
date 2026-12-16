@@ -47,22 +47,21 @@ fn contract_notes_decode_both_shapes_and_recover_only_bound_format_failures() {
         context::frozen_file_prompt(directory.path(), &[stage.clone()], "run", "file-000")
             .is_some()
     );
-    assert!(context::recover_format_response(
-        directory.path(),
-        &mut stage,
-        "different-run",
-        prompt
-    )
-    .is_none());
+    assert!(
+        context::recover_format_response(directory.path(), &mut stage, "different-run", prompt)
+            .is_none()
+    );
     let mut authentication_failure = stage.clone();
     authentication_failure.error = Some("HTTP 401".into());
-    assert!(context::recover_format_response(
-        directory.path(),
-        &mut authentication_failure,
-        "run",
-        prompt
-    )
-    .is_none());
+    assert!(
+        context::recover_format_response(
+            directory.path(),
+            &mut authentication_failure,
+            "run",
+            prompt
+        )
+        .is_none()
+    );
     assert!(
         context::recover_format_response(directory.path(), &mut stage, "run", prompt).is_some()
     );
@@ -264,9 +263,11 @@ fn snapshot_annotation_preserves_indentation_string_spaces_and_long_lines() {
         &mut unavailable,
         str::to_owned,
     );
-    assert!(context
-        .annotated_patch
-        .contains(&format!("RIGHT 1 +{source}\n")));
+    assert!(
+        context
+            .annotated_patch
+            .contains(&format!("RIGHT 1 +{source}\n"))
+    );
     assert!(context.annotated_patch.contains("LEFT 1 -    old()"));
     assert_eq!(lines.len(), 2);
     assert!(unavailable.is_empty());
@@ -326,22 +327,28 @@ fn strict_locations_filter_before_limit_and_preserve_non_inline_evidence() {
     assert_eq!(result.inline_findings[0].side, CommentSide::Left);
     assert_eq!(result.summary_findings.len(), 5);
     assert_eq!(result.observations.len(), 1);
-    assert!(result.observations[0]
-        .title
-        .as_deref()
-        .unwrap()
-        .starts_with("[P1]"));
+    assert!(
+        result.observations[0]
+            .title
+            .as_deref()
+            .unwrap()
+            .starts_with("[P1]")
+    );
     assert!(report::conclusion(&result).contains("已确认 3"));
-    assert!(result.observations[0]
-        .evidence
-        .as_deref()
-        .unwrap()
-        .contains("cancelled"));
-    assert!(result.observations[0]
-        .next_step
-        .as_deref()
-        .unwrap()
-        .contains("evidence"));
+    assert!(
+        result.observations[0]
+            .evidence
+            .as_deref()
+            .unwrap()
+            .contains("cancelled")
+    );
+    assert!(
+        result.observations[0]
+            .next_step
+            .as_deref()
+            .unwrap()
+            .contains("evidence")
+    );
     let unplaced = result
         .summary_findings
         .iter()
@@ -376,9 +383,11 @@ fn shard_boundaries_preserve_hunks_and_disclose_unreviewed_content() {
     let (shards, missing) = context::shards(&config, &context);
     assert_eq!(shards.len(), 2);
     assert!(missing.is_empty());
-    assert!(shards
-        .iter()
-        .all(|s| s.bytes <= limit && s.files.len() == 1));
+    assert!(
+        shards
+            .iter()
+            .all(|s| s.bytes <= limit && s.files.len() == 1)
+    );
     assert_eq!(
         shards
             .iter()
@@ -420,15 +429,17 @@ fn cli_requires_explicit_publication_and_unambiguous_input() {
         args.extend(tail);
         assert!(parse(args).is_err());
     }
-    assert!(parse(vec![
-        "--repo",
-        "../bad/repo",
-        "--pr",
-        "1",
-        "--output-dir",
-        "work"
-    ])
-    .is_err());
+    assert!(
+        parse(vec![
+            "--repo",
+            "../bad/repo",
+            "--pr",
+            "1",
+            "--output-dir",
+            "work"
+        ])
+        .is_err()
+    );
 }
 
 #[test]
@@ -517,4 +528,85 @@ fn artifacts_round_trip_atomically_and_cache_key_covers_every_input() {
         key,
         input_key(&snapshot, &Config::default(), &json!({"model":"other"}), "").unwrap()
     );
+}
+
+#[test]
+fn shared_prefix_is_byte_exact_across_file_single_shard_and_global_prompts() {
+    let mut instructions = BTreeMap::new();
+    instructions.insert(
+        "src/example.rs".into(),
+        "AGENTS: preserve wire contract".into(),
+    );
+    let snapshot = ReviewSnapshot {
+        repo: "owner/repo".into(),
+        pr: PullRequest {
+            number: 42,
+            title: "Adapt S5R worker".into(),
+            url: "https://github.test/owner/repo/pull/42".into(),
+            head_ref_oid: "head-sha".into(),
+            base_ref_name: "main".into(),
+            body: Some("Update extension lifecycle and SSE stream.".into()),
+            files: Vec::new(),
+            author: None,
+        },
+        base_sha: "base-sha".into(),
+        context: fixture("@@ -1 +1 @@\n-old\n+new\n"),
+        checks: vec![VerificationItem {
+            command: Some("cargo test".into()),
+            status: Some("passed".into()),
+            notes: Some("ok".into()),
+        }],
+        instructions,
+        request: "Check lock discipline across .await".into(),
+    };
+    let (shards, incomplete) = context::shards(&Config::default(), &snapshot.context);
+    assert_eq!(shards.len(), 1);
+    let worktree = Path::new("/tmp/pr-42-worktree");
+    let prefix = pipeline::shared_pr_prefix(&snapshot, worktree, "PR #40: prior lead");
+
+    let file_prompt =
+        pipeline::build_file_shard_prompt(&prefix, &snapshot, &shards[0], &json!({"contracts":[]}));
+    let single_global_prompt =
+        pipeline::build_single_shard_global_prompt(&prefix, &snapshot, &shards[0], &incomplete);
+    let adjudication_prompt = pipeline::build_global_adjudication_prompt(
+        &prefix,
+        &snapshot,
+        &incomplete,
+        &json!({"confirmed_findings":[]}),
+        &[],
+    )
+    .unwrap();
+
+    assert!(file_prompt.starts_with(&prefix));
+    assert!(single_global_prompt.starts_with(&prefix));
+    assert!(adjudication_prompt.starts_with(&prefix));
+    assert!(single_global_prompt.contains(review_global::CONTRACT));
+    assert!(adjudication_prompt.contains(review_global::CONTRACT));
+}
+
+#[test]
+fn single_shard_fast_path_requires_single_shard_budget_and_no_migration() {
+    let context = fixture("@@ -1 +1 @@\n-old\n+new\n");
+    let (one_shard, _) = context::shards(&Config::default(), &context);
+    assert_eq!(one_shard.len(), 1);
+    let two_shards = vec![one_shard[0].clone(), one_shard[0].clone()];
+
+    assert!(pipeline::single_shard_fast_path_eligible(
+        &one_shard, 1, false
+    ));
+    assert!(pipeline::single_shard_fast_path_eligible(
+        &one_shard, 15, false
+    ));
+    assert!(!pipeline::single_shard_fast_path_eligible(&[], 15, false));
+    assert!(!pipeline::single_shard_fast_path_eligible(
+        &two_shards,
+        15,
+        false
+    ));
+    assert!(!pipeline::single_shard_fast_path_eligible(
+        &one_shard, 0, false
+    ));
+    assert!(!pipeline::single_shard_fast_path_eligible(
+        &one_shard, 15, true
+    ));
 }

@@ -60,8 +60,13 @@ impl ReviewRevision {
     }
 
     pub fn prompt(&self) -> String {
-        format!("Frozen review revisions: base={} head={} merge_base={}\nUse `git diff {} -- <path>` and `git show <sha>:<path>` for related code. Do not use bare local branch names: shared-cache branches can be stale.\n",
-            self.base_sha, self.head_sha, self.merge_base_sha, self.range())
+        format!(
+            "Frozen review revisions: base={} head={} merge_base={}\nUse `git diff {} -- <path>` and `git show <sha>:<path>` for related code. Do not use bare local branch names: shared-cache branches can be stale.\n",
+            self.base_sha,
+            self.head_sha,
+            self.merge_base_sha,
+            self.range()
+        )
     }
 
     pub fn matches_metadata(&self, pr: &PullRequest, metadata: &Value) -> bool {
@@ -89,8 +94,10 @@ impl ReviewRevision {
                     .context("missing current PR base SHA")?,
             ),
         )?;
-        anyhow::ensure!(current.merge_base_sha == self.merge_base_sha,
-            "PR merge base changed during review; refusing to publish findings for an obsolete diff");
+        anyhow::ensure!(
+            current.merge_base_sha == self.merge_base_sha,
+            "PR merge base changed during review; refusing to publish findings for an obsolete diff"
+        );
         Ok(())
     }
 }
@@ -101,8 +108,10 @@ pub(super) fn validate_manifest(
     count: u64,
     files: &[PullRequestApiFile],
 ) -> Result<()> {
-    anyhow::ensure!(count <= 3_000,
-        "PR declares {count} files, exceeding GitHub's 3000-file pull-request API limit; refusing an incomplete review. Split this PR before retrying.");
+    anyhow::ensure!(
+        count <= 3_000,
+        "PR declares {count} files, exceeding GitHub's 3000-file pull-request API limit; refusing an incomplete review. Split this PR before retrying."
+    );
     let paths = run_command(
         "git",
         &[
@@ -128,9 +137,14 @@ pub(super) fn validate_manifest(
             )
         })
         .collect();
-    anyhow::ensure!(files.len() == count as usize && names.len() == files.len() && remote == local,
+    anyhow::ensure!(
+        files.len() == count as usize && names.len() == files.len() && remote == local,
         "PR file manifest incomplete or inconsistent: GitHub declared {count}, returned {}, local diff has {} files; missing={:?}; unexpected={:?}",
-        files.len(), local.len(), local.difference(&remote).take(8).collect::<Vec<_>>(), remote.difference(&local).take(8).collect::<Vec<_>>());
+        files.len(),
+        local.len(),
+        local.difference(&remote).take(8).collect::<Vec<_>>(),
+        remote.difference(&local).take(8).collect::<Vec<_>>()
+    );
     Ok(())
 }
 
@@ -205,13 +219,15 @@ mod tests {
             validate_manifest(root.path(), &revision, 2, &files).unwrap();
             assert!(validate_manifest(root.path(), &revision, 3, &files).is_err());
             assert!(validate_manifest(root.path(), &revision, 1, &files[..1]).is_err());
-            assert!(validate_manifest(
-                root.path(),
-                &revision,
-                2,
-                &[file("source.rs"), file("source.rs")]
-            )
-            .is_err());
+            assert!(
+                validate_manifest(
+                    root.path(),
+                    &revision,
+                    2,
+                    &[file("source.rs"), file("source.rs")]
+                )
+                .is_err()
+            );
             let mut metadata =
                 json!({"baseRefName": pr.base_ref_name, "baseRefOid": base, "headRefOid": head});
             assert!(revision.matches_metadata(&pr, &metadata));
@@ -224,25 +240,33 @@ mod tests {
                 .ensure_current_diff(root.path(), &pr, &metadata)
                 .unwrap();
             metadata["baseRefOid"] = json!(head);
-            assert!(frozen
-                .ensure_current_diff(root.path(), &pr, &metadata)
-                .is_err());
+            assert!(
+                frozen
+                    .ensure_current_diff(root.path(), &pr, &metadata)
+                    .is_err()
+            );
             metadata["baseRefOid"] = json!(base);
             metadata["baseRefName"] = json!("main");
             assert!(!revision.matches_metadata(&pr, &metadata));
-            assert!(frozen
-                .ensure_current_diff(root.path(), &pr, &metadata)
-                .is_err());
+            assert!(
+                frozen
+                    .ensure_current_diff(root.path(), &pr, &metadata)
+                    .is_err()
+            );
             metadata["baseRefName"] = json!(pr.base_ref_name);
             metadata["headRefOid"] = json!(ancestor);
             assert!(!revision.matches_metadata(&pr, &metadata));
-            assert!(frozen
-                .ensure_current_diff(root.path(), &pr, &metadata)
-                .is_err());
-            assert!(validate_manifest(root.path(), &revision, 3_001, &files)
-                .unwrap_err()
-                .to_string()
-                .contains("3000-file"));
+            assert!(
+                frozen
+                    .ensure_current_diff(root.path(), &pr, &metadata)
+                    .is_err()
+            );
+            assert!(
+                validate_manifest(root.path(), &revision, 3_001, &files)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("3000-file")
+            );
         }
         pr.head_ref_oid = ancestor;
         assert!(ReviewRevision::resolve(root.path(), &pr, None).is_err());
@@ -279,12 +303,14 @@ mod tests {
         );
         let context = collect_review_context(&config, &trigger, &large_pr_worktree).unwrap();
         assert!(context.files.len() > 4);
-        assert!(!context
-            .text
-            .split("PR metadata JSON:")
-            .next()
-            .unwrap()
-            .contains("gh pr diff"));
+        assert!(
+            !context
+                .text
+                .split("PR metadata JSON:")
+                .next()
+                .unwrap()
+                .contains("gh pr diff")
+        );
         println!(
             "#1300 stacked base resolved; #1306 validated {} changed files",
             context.files.len()

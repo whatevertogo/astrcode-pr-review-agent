@@ -1,3 +1,15 @@
+use std::{
+    fs::{self, OpenOptions},
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use anyhow::{Context, Result};
+use fs2::FileExt;
+use tokio_util::sync::CancellationToken;
+
+use crate::*;
+
 pub async fn poll_once(config: &Config) -> Result<()> {
     ensure_layout(config)?;
     let lock_path = agent_dir()?.join("run.lock");
@@ -50,13 +62,20 @@ pub async fn poll_once(config: &Config) -> Result<()> {
     result.map(|_| ())
 }
 
-pub async fn poll_forever(config: Config) {
+pub async fn poll_forever(config: Config, cancel: CancellationToken) {
     let _discovery = mention::start_discovery(&config);
+    let sleep_duration = Duration::from_secs(config.poll_interval_seconds.max(5));
     loop {
+        if cancel.is_cancelled() {
+            break;
+        }
         if let Err(error) = poll_once(&config).await {
             eprintln!("astrcode-pr-review-agent poll failed: {error:#}");
         }
-        tokio::time::sleep(Duration::from_secs(config.poll_interval_seconds.max(5))).await;
+        tokio::select! {
+            () = cancel.cancelled() => break,
+            () = tokio::time::sleep(sleep_duration) => {}
+        }
     }
 }
 
@@ -66,8 +85,8 @@ async fn poll_inner(config: &Config, state: &mut State) -> Result<String> {
     let mut queued = mention::import_mentions(state)?;
     let mut auto_queued = 0usize;
     let mut skipped = 0usize;
-    let run_info = ensure_astrcode_run_info()?;
-    let mut cleanup = cleanup_completed_pr_resources(config, state, Some(&run_info))?;
+    let host = HostClient::connect_or_start().await?;
+    let mut cleanup = cleanup_completed_pr_resources(config, state, Some(&host)).await?;
     let recovered = recover_stale_running_reviews(config, state)?;
     let mut pending_triggers = Vec::new();
     let webhook_queued = drain_webhook_events(config, state, &mut pending_triggers)?;
@@ -96,7 +115,7 @@ async fn poll_inner(config: &Config, state: &mut State) -> Result<String> {
 
     sort_pending_triggers(state, &mut pending_triggers);
     if has_running_review(state) {
-        cleanup += cleanup_completed_pr_resources(config, state, Some(&run_info))?;
+        cleanup += cleanup_completed_pr_resources(config, state, Some(&host)).await?;
         return Ok(format!(
             "handled 0 trigger(s), queued {queued} mention trigger(s), queued {auto_queued} auto \
              trigger(s), skipped {skipped} comment(s), baselined {baselined} repo(s), pending {} \
@@ -111,11 +130,11 @@ async fn poll_inner(config: &Config, state: &mut State) -> Result<String> {
     let next =
         mention::next_pending(config, state)?.or_else(|| pending_triggers.into_iter().next());
     if let Some(trigger) = next {
-        process_trigger(config, state, &run_info, trigger).await?;
+        process_trigger(config, state, &host, trigger).await?;
         handled += 1;
     }
 
-    cleanup += cleanup_completed_pr_resources(config, state, Some(&run_info))?;
+    cleanup += cleanup_completed_pr_resources(config, state, Some(&host)).await?;
 
     Ok(format!(
         "handled {handled} trigger(s), queued {queued} mention trigger(s), queued {auto_queued} \
@@ -126,18 +145,18 @@ async fn poll_inner(config: &Config, state: &mut State) -> Result<String> {
 }
 
 #[derive(Default)]
-struct WebhookQueueDrain {
-    mentions: usize,
-    auto_reviews: usize,
-    skipped: usize,
+pub(crate) struct WebhookQueueDrain {
+    pub(crate) mentions: usize,
+    pub(crate) auto_reviews: usize,
+    pub(crate) skipped: usize,
 }
 
-fn should_run_reconciliation(config: &Config, state: &State) -> bool {
+pub(crate) fn should_run_reconciliation(config: &Config, state: &State) -> bool {
     let _ = (config, state);
     true
 }
 
-fn drain_webhook_events(
+pub(crate) fn drain_webhook_events(
     config: &Config,
     state: &mut State,
     pending_triggers: &mut Vec<ReviewTrigger>,
@@ -244,7 +263,7 @@ fn mark_queue_event_done(state: &mut State, event_id: &str, message: String) {
     }
 }
 
-fn baseline_auto_review_repos(
+pub(crate) fn baseline_auto_review_repos(
     config: &Config,
     state: &mut State,
     open_prs: &[(String, PullRequest)],
@@ -271,7 +290,7 @@ fn baseline_auto_review_repos(
     Ok(baselined)
 }
 
-fn enqueue_auto_review_trigger(
+pub(crate) fn enqueue_auto_review_trigger(
     config: &Config,
     state: &mut State,
     repo: &str,
@@ -295,15 +314,15 @@ fn enqueue_auto_review_trigger(
     let is_new = mark_seen_open_pr(state, repo, pr, now);
     let key = pr_key(repo, pr.number);
     if !is_new {
-        if let Some(record) = state.auto_pr_reviews.get_mut(&key) {
-            if record.status == STATUS_PENDING {
-                record.head_sha = pr.head_ref_oid.clone();
-                return Ok(Some(ReviewTrigger {
-                    repo: repo.to_owned(),
-                    pr: pr.clone(),
-                    kind: ReviewTriggerKind::NewPullRequest,
-                }));
-            }
+        if let Some(record) = state.auto_pr_reviews.get_mut(&key)
+            && record.status == STATUS_PENDING
+        {
+            record.head_sha = pr.head_ref_oid.clone();
+            return Ok(Some(ReviewTrigger {
+                repo: repo.to_owned(),
+                pr: pr.clone(),
+                kind: ReviewTriggerKind::NewPullRequest,
+            }));
         }
         return Ok(None);
     }
@@ -322,25 +341,25 @@ fn enqueue_auto_review_trigger(
     }))
 }
 
-fn is_trigger_comment(config: &Config, repo: &str, comment: &IssueComment) -> bool {
+pub(crate) fn is_trigger_comment(config: &Config, repo: &str, comment: &IssueComment) -> bool {
     mention::rejection(config, repo, comment).is_none()
 }
 
-fn is_trusted_comment_author(config: &Config, author: &str) -> bool {
+pub(crate) fn is_trusted_comment_author(config: &Config, author: &str) -> bool {
     config
         .trusted_comment_authors
         .iter()
         .any(|trusted| trusted.eq_ignore_ascii_case(author))
 }
 
-fn is_repo_allowlisted(config: &Config, repo: &str) -> bool {
+pub(crate) fn is_repo_allowlisted(config: &Config, repo: &str) -> bool {
     config
         .repos
         .iter()
         .any(|allowed_repo| allowed_repo.eq_ignore_ascii_case(repo))
 }
 
-fn acknowledge_trigger(config: &Config, trigger: &ReviewTrigger) {
+pub(crate) fn acknowledge_trigger(config: &Config, trigger: &ReviewTrigger) {
     let Some(comment) = trigger.comment() else {
         return;
     };
@@ -355,7 +374,7 @@ fn acknowledge_trigger(config: &Config, trigger: &ReviewTrigger) {
 async fn process_trigger(
     config: &Config,
     state: &mut State,
-    run_info: &RunInfo,
+    host: &HostClient,
     trigger: ReviewTrigger,
 ) -> Result<()> {
     let key = trigger.state_key();
@@ -375,7 +394,7 @@ async fn process_trigger(
         }
     }
 
-    let result = review_trigger(config, state, run_info, &trigger).await;
+    let result = review_trigger(config, state, host, &trigger).await;
     match result {
         Ok(record) => {
             mark_trigger_commented(state, &key, &record);
@@ -404,7 +423,7 @@ async fn process_trigger(
 }
 
 #[cfg(test)]
-fn insert_pending_mention_trigger(state: &mut State, trigger: &ReviewTrigger) -> bool {
+pub(crate) fn insert_pending_mention_trigger(state: &mut State, trigger: &ReviewTrigger) -> bool {
     let Some(comment) = trigger.comment() else {
         return false;
     };
@@ -418,7 +437,7 @@ fn insert_pending_mention_trigger(state: &mut State, trigger: &ReviewTrigger) ->
     true
 }
 
-fn mark_trigger_running(state: &mut State, trigger: &ReviewTrigger) {
+pub(crate) fn mark_trigger_running(state: &mut State, trigger: &ReviewTrigger) {
     let key = trigger.state_key();
     let now = now_epoch();
     match trigger.comment() {
@@ -446,7 +465,7 @@ fn mark_trigger_running(state: &mut State, trigger: &ReviewTrigger) {
     }
 }
 
-fn new_processed_comment(
+pub(crate) fn new_processed_comment(
     trigger: &ReviewTrigger,
     comment: &IssueComment,
     status: &str,
@@ -465,7 +484,7 @@ fn new_processed_comment(
     }
 }
 
-fn new_auto_pr_review(repo: &str, pr: &PullRequest, status: &str) -> AutoPrReview {
+pub(crate) fn new_auto_pr_review(repo: &str, pr: &PullRequest, status: &str) -> AutoPrReview {
     AutoPrReview {
         repo: repo.to_owned(),
         pr_number: pr.number,
@@ -481,7 +500,7 @@ fn new_auto_pr_review(repo: &str, pr: &PullRequest, status: &str) -> AutoPrRevie
     }
 }
 
-fn mark_seen_open_pr(state: &mut State, repo: &str, pr: &PullRequest, now: u64) -> bool {
+pub(crate) fn mark_seen_open_pr(state: &mut State, repo: &str, pr: &PullRequest, now: u64) -> bool {
     let key = pr_key(repo, pr.number);
     match state.seen_open_prs.get_mut(&key) {
         Some(seen) => {
@@ -505,7 +524,7 @@ fn mark_seen_open_pr(state: &mut State, repo: &str, pr: &PullRequest, now: u64) 
     }
 }
 
-fn mark_trigger_commented(state: &mut State, key: &str, record: &ReviewRecord) {
+pub(crate) fn mark_trigger_commented(state: &mut State, key: &str, record: &ReviewRecord) {
     if let Some(entry) = state.processed_comments.get_mut(key) {
         entry.session_id = Some(record.session_id.clone());
         entry.status = STATUS_COMMENTED.into();
@@ -521,7 +540,12 @@ fn mark_trigger_commented(state: &mut State, key: &str, record: &ReviewRecord) {
     }
 }
 
-fn mark_trigger_failed(state: &mut State, key: &str, trigger: &ReviewTrigger, error: String) {
+pub(crate) fn mark_trigger_failed(
+    state: &mut State,
+    key: &str,
+    trigger: &ReviewTrigger,
+    error: String,
+) {
     if let Some(entry) = state.processed_comments.get_mut(key) {
         entry.status = STATUS_FAILED.into();
         entry.finished_at = Some(now_epoch());
@@ -549,7 +573,7 @@ fn update_auto_review_failure_comment(state: &mut State, key: &str, url: String)
     }
 }
 
-fn sort_pending_triggers(state: &State, triggers: &mut [ReviewTrigger]) {
+pub(crate) fn sort_pending_triggers(state: &State, triggers: &mut [ReviewTrigger]) {
     triggers.sort_by(|left, right| {
         pending_trigger_order_key(state, left).cmp(&pending_trigger_order_key(state, right))
     });
@@ -578,7 +602,7 @@ fn pending_trigger_order_key(state: &State, trigger: &ReviewTrigger) -> (u8, u64
     }
 }
 
-fn has_running_review(state: &State) -> bool {
+pub(crate) fn has_running_review(state: &State) -> bool {
     state
         .processed_comments
         .values()
@@ -597,7 +621,7 @@ fn recover_stale_running_reviews(config: &Config, state: &mut State) -> Result<u
     Ok(recovered)
 }
 
-fn mark_stale_running_reviews_failed(config: &Config, state: &mut State) -> usize {
+pub(crate) fn mark_stale_running_reviews_failed(config: &Config, state: &mut State) -> usize {
     let now = now_epoch();
     let timeout = config.review_timeout_seconds.saturating_add(60);
     let mut recovered = 0usize;
@@ -645,18 +669,18 @@ impl std::ops::AddAssign for CleanupStats {
     }
 }
 
-fn cleanup_completed_pr_resources(
+async fn cleanup_completed_pr_resources(
     config: &Config,
     state: &mut State,
-    run_info: Option<&RunInfo>,
+    host: Option<&HostClient>,
 ) -> Result<CleanupStats> {
     Ok(CleanupStats {
         worktrees: cleanup_completed_pr_worktrees(config, state)?,
-        sessions: cleanup_completed_pr_sessions(config, state, run_info)?,
+        sessions: cleanup_completed_pr_sessions(config, state, host).await?,
     })
 }
 
-fn cleanup_completed_pr_worktrees(config: &Config, state: &mut State) -> Result<usize> {
+pub(crate) fn cleanup_completed_pr_worktrees(config: &Config, state: &mut State) -> Result<usize> {
     let now = now_epoch();
     let delay = config.worktree_cleanup_delay_seconds;
     let candidates = cleanup_candidates(state, now, delay);
@@ -684,10 +708,10 @@ fn cleanup_completed_pr_worktrees(config: &Config, state: &mut State) -> Result<
     Ok(cleaned)
 }
 
-fn cleanup_completed_pr_sessions(
+async fn cleanup_completed_pr_sessions(
     config: &Config,
     state: &mut State,
-    run_info: Option<&RunInfo>,
+    host: Option<&HostClient>,
 ) -> Result<usize> {
     let now = now_epoch();
     let delay = config.session_cleanup_delay_seconds;
@@ -695,21 +719,21 @@ fn cleanup_completed_pr_sessions(
 
     let mut cleaned = 0usize;
     for (key, session, finished_at) in candidates {
-        if let Some(run_info) = run_info {
-            if let Err(error) = delete_session(run_info, &session.session_id) {
-                if session_delete_error_is_not_found(&error) {
-                    eprintln!(
-                        "astrcode session {} for {} is already gone; removing stale tracking",
-                        session.session_id, key
-                    );
-                } else {
-                    eprintln!(
-                        "failed to delete astrcode session {} for {} during session cleanup; \
-                         keeping tracking for retry: {error:#}",
-                        session.session_id, key
-                    );
-                    continue;
-                }
+        if let Some(host) = host
+            && let Err(error) = host.delete_session(&session.session_id).await
+        {
+            if session_delete_error_is_not_found(&error) {
+                eprintln!(
+                    "astrcode session {} for {} is already gone; removing stale tracking",
+                    session.session_id, key
+                );
+            } else {
+                eprintln!(
+                    "failed to delete astrcode session {} for {} during session cleanup; \
+                     keeping tracking for retry: {error:#}",
+                    session.session_id, key
+                );
+                continue;
             }
         }
 
@@ -743,7 +767,7 @@ fn session_delete_error_is_not_found(error: &anyhow::Error) -> bool {
 }
 
 #[cfg(test)]
-fn cleanup_completed_pr_sessions_after_delete_result(
+pub(crate) fn cleanup_completed_pr_sessions_after_delete_result(
     config: &Config,
     state: &mut State,
     delete_session_result: Result<()>,
@@ -754,15 +778,15 @@ fn cleanup_completed_pr_sessions_after_delete_result(
 
     let mut cleaned = 0usize;
     for (key, session, finished_at) in candidates {
-        if let Err(error) = &delete_session_result {
-            if !session_delete_error_is_not_found(error) {
-                eprintln!(
-                    "failed to delete astrcode session {} for {} during session cleanup; keeping \
-                     tracking for retry: {error:#}",
-                    session.session_id, key
-                );
-                continue;
-            }
+        if let Err(error) = &delete_session_result
+            && !session_delete_error_is_not_found(error)
+        {
+            eprintln!(
+                "failed to delete astrcode session {} for {} during session cleanup; keeping \
+                 tracking for retry: {error:#}",
+                session.session_id, key
+            );
+            continue;
         }
 
         let worktree = PathBuf::from(&session.worktree);
@@ -787,7 +811,7 @@ fn cleanup_completed_pr_sessions_after_delete_result(
 }
 
 #[cfg(test)]
-fn cleanup_completed_pr_sessions_without_server(
+pub(crate) fn cleanup_completed_pr_sessions_without_server(
     config: &Config,
     state: &mut State,
 ) -> Result<usize> {
@@ -825,11 +849,10 @@ fn cleanup_candidate_for_pr(
         if matches!(
             record.status.as_str(),
             STATUS_COMMENTED | STATUS_FAILED | STATUS_ABORTED
-        ) {
-            if let Some(finished_at) = record.finished_at {
-                latest_finished =
-                    Some(latest_finished.map_or(finished_at, |latest| latest.max(finished_at)));
-            }
+        ) && let Some(finished_at) = record.finished_at
+        {
+            latest_finished =
+                Some(latest_finished.map_or(finished_at, |latest| latest.max(finished_at)));
         }
     }
     for record in state.auto_pr_reviews.values().filter(|record| {
@@ -844,11 +867,10 @@ fn cleanup_candidate_for_pr(
         if matches!(
             record.status.as_str(),
             STATUS_COMMENTED | STATUS_FAILED | STATUS_ABORTED
-        ) {
-            if let Some(finished_at) = record.finished_at {
-                latest_finished =
-                    Some(latest_finished.map_or(finished_at, |latest| latest.max(finished_at)));
-            }
+        ) && let Some(finished_at) = record.finished_at
+        {
+            latest_finished =
+                Some(latest_finished.map_or(finished_at, |latest| latest.max(finished_at)));
         }
     }
 

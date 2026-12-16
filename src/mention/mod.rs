@@ -144,7 +144,7 @@ fn validate_with(
         Err(error) if github::is_missing(&error) => {
             return Ok(Validation::Rejected(
                 "comment_deleted_or_inaccessible".into(),
-            ))
+            ));
         }
         Err(error) => return Err(error),
     };
@@ -168,7 +168,7 @@ fn validate_with(
     let value = match get(&format!("repos/{}/pulls/{}", actual.repo, actual.pr), None) {
         Ok(reply) => reply.body,
         Err(e) if github::is_missing(&e) => {
-            return Ok(Validation::Rejected("pr_deleted_or_inaccessible".into()))
+            return Ok(Validation::Rejected("pr_deleted_or_inaccessible".into()));
         }
         Err(e) => return Err(e),
     };
@@ -278,15 +278,18 @@ fn arguments(args: Vec<String>, allow_dry_run: bool) -> Result<(Target, bool)> {
     ))
 }
 
+pub(crate) fn enqueue_with_config(
+    config: &Config,
+    comment_url: &str,
+    dry_run: bool,
+) -> Result<Value> {
+    let target = Target::parse(comment_url)?;
+    receive(config, &target, "http_api", dry_run)
+}
+
 pub fn enqueue_cli(args: Vec<String>) -> Result<()> {
     let (target, dry) = arguments(args, true)?;
-    // Loading configuration must not create files during --dry-run.
-    let path = agent_dir()?.join("config.json");
-    let config = if path.exists() {
-        serde_json::from_slice(&fs::read(path)?)?
-    } else {
-        Config::default()
-    };
+    let config = Config::load()?;
     println!("{}", receive(&config, &target, "cli", dry)?);
     Ok(())
 }

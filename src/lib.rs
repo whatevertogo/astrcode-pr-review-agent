@@ -1,47 +1,61 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
-    io::{Read, Write},
-    net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
-    sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 use anyhow::{Context, Result};
-use fs2::FileExt;
-use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::Sha256;
-use wait_timeout::ChildExt;
 
-include!("types.rs");
-include!("webhook.rs");
-include!("poller.rs");
-include!("staging.rs");
-include!("review.rs");
-include!("review_context.rs");
-include!("review_validation.rs");
-include!("status.rs");
-
+pub mod config;
+pub mod extension;
+pub mod git_isolation;
+pub mod host_client;
 mod mention;
+mod poller;
+mod review;
 mod review_behavior;
 mod review_comments;
+mod review_context;
 mod review_global;
 mod review_memory;
 mod review_planning;
 mod review_revision;
-use review_revision::ReviewRevision;
-pub mod git_isolation;
-pub use mention::{discover_once, enqueue_cli, mention_status_cli};
-
 mod review_run;
+mod review_validation;
+mod staging;
+mod status;
+mod types;
+mod webhook;
+
+pub use config::{Config, DEFAULT_MARKER, EXTENSION_ID};
+pub use extension::{DISABLE_POLL_ENV, PrReviewExtension};
+pub use host_client::HostClient;
+pub use mention::{discover_once, enqueue_cli, mention_status_cli};
+pub use poller::{poll_forever, poll_once};
 pub use review_run::{render_review_result, review_cli};
+pub use status::status_text;
+pub use types::AGENT_LINE;
+
+pub(crate) use config::*;
+pub(crate) use host_client::*;
+pub(crate) use poller::*;
+pub(crate) use review::*;
+pub(crate) use review_context::*;
+pub(crate) use review_revision::ReviewRevision;
+pub(crate) use review_validation::*;
+pub(crate) use staging::*;
+pub(crate) use status::*;
+pub(crate) use types::*;
+pub(crate) use webhook::*;
 
 #[cfg(test)]
 mod tests {
+    use hmac::Mac;
+
     use super::*;
 
     fn test_config(root: &Path) -> Config {
@@ -635,9 +649,11 @@ mod tests {
         let source = format!("    let value = \"{}  spaced\";", "x".repeat(600));
         indented.patch = Some(format!("@@ -0,0 +1,1 @@\n+{source}\n"));
         let (contexts, _, _) = build_review_file_contexts(&Config::default(), &[indented]);
-        assert!(contexts[0]
-            .annotated_patch
-            .contains(&format!("RIGHT 1 +{source}")));
+        assert!(
+            contexts[0]
+                .annotated_patch
+                .contains(&format!("RIGHT 1 +{source}"))
+        );
     }
 
     #[test]
@@ -849,9 +865,11 @@ One concrete finding and one repo-history reminder.
             coverage.entries["src/not-reached.rs"].status,
             CoverageStatus::Failed
         );
-        assert!(coverage_residual_risk(&coverage)
-            .iter()
-            .any(|r| r.contains("budget exhausted")));
+        assert!(
+            coverage_residual_risk(&coverage)
+                .iter()
+                .any(|r| r.contains("budget exhausted"))
+        );
 
         let prior = ReviewBotOutput {
             confirmed_findings: vec![review_finding("P1", "candidate", 10)],
@@ -876,16 +894,18 @@ One concrete finding and one repo-history reminder.
         assert!(validated.global_review_complete);
         assert!(review_global::summary(&validated).contains("保留 0，排除 1，待核实 1"));
         validated.global_review_complete = false;
-        assert!(publish_structured_review(
-            &Config::default(),
-            &auto_trigger("owner/repo", 1),
-            "fixture",
-            &validated,
-            || Ok(()),
-        )
-        .unwrap_err()
-        .to_string()
-        .contains("mandatory global review"));
+        assert!(
+            publish_structured_review(
+                &Config::default(),
+                &auto_trigger("owner/repo", 1),
+                "fixture",
+                &validated,
+                || Ok(()),
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("mandatory global review")
+        );
         let mut blocked_output = prior.clone();
         blocked_output.global_review_complete = true;
         let blocked = validate_review_output(&Config::default(), &blocked_output, &context);
@@ -914,11 +934,13 @@ One concrete finding and one repo-history reminder.
         ] {
             let mut invalid = invalid;
             invalid["investigation_log"] = raw["investigation_log"].clone();
-            assert!(review_global::validate(
-                &parse_review_bot_output(&invalid.to_string()).unwrap(),
-                &candidates
-            )
-            .is_err());
+            assert!(
+                review_global::validate(
+                    &parse_review_bot_output(&invalid.to_string()).unwrap(),
+                    &candidates
+                )
+                .is_err()
+            );
         }
         let tagged = parse_review_bot_output("<global_review_complete>true</global_review_complete><investigation_log>caller.rs:20 guards the path</investigation_log><candidate_check id=\"C001\" outcome=\"rejected\">caller.rs:20 guards the path</candidate_check><candidate_check id=\"C002\" outcome=\"rejected\">writer.rs:10 serializes both writers</candidate_check>").unwrap();
         review_global::validate(&tagged, &candidates).unwrap();
@@ -943,14 +965,16 @@ One concrete finding and one repo-history reminder.
         assert_eq!(repaired.observations.len(), output.observations.len());
         assert_eq!(repaired.investigation_log, output.investigation_log);
         review_global::validate(&repaired, &candidates).unwrap();
-        assert!(review_global::validate(
-            &ReviewBotOutput {
-                global_review_complete: true,
-                ..Default::default()
-            },
-            &[]
-        )
-        .is_err());
+        assert!(
+            review_global::validate(
+                &ReviewBotOutput {
+                    global_review_complete: true,
+                    ..Default::default()
+                },
+                &[]
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -962,7 +986,9 @@ One concrete finding and one repo-history reminder.
             "{\"summary\":\"code value\"}",
             "{not JSON}",
         ] {
-            let text = format!("Reviewed the caller.\n<investigation_log>\n- src/gate.rs:42 clears the set to {code}; caller.rs:10 checks it.\n</investigation_log>\n<summary>No new defect</summary>\n<global_review_complete>true</global_review_complete>");
+            let text = format!(
+                "Reviewed the caller.\n<investigation_log>\n- src/gate.rs:42 clears the set to {code}; caller.rs:10 checks it.\n</investigation_log>\n<summary>No new defect</summary>\n<global_review_complete>true</global_review_complete>"
+            );
             let parsed = parse_review_bot_output(&text).unwrap();
             review_global::validate(&parsed, &[]).unwrap();
             assert_eq!(parsed.investigation_log.len(), 1);
@@ -1101,18 +1127,24 @@ One concrete finding and one repo-history reminder.
         assert_eq!(validated.inline_findings.len(), 1);
         assert_eq!(validated.inline_findings[0].title, "Valid issue");
         assert_eq!(validated.unplaced_findings.len(), 3);
-        assert!(validated
-            .unplaced_findings
-            .iter()
-            .any(|finding| finding.reason.contains("duplicate")));
-        assert!(validated
-            .unplaced_findings
-            .iter()
-            .any(|finding| finding.reason.contains("not a commentable")));
-        assert!(validated
-            .unplaced_findings
-            .iter()
-            .any(|finding| finding.reason.contains("max_inline_comments")));
+        assert!(
+            validated
+                .unplaced_findings
+                .iter()
+                .any(|finding| finding.reason.contains("duplicate"))
+        );
+        assert!(
+            validated
+                .unplaced_findings
+                .iter()
+                .any(|finding| finding.reason.contains("not a commentable"))
+        );
+        assert!(
+            validated
+                .unplaced_findings
+                .iter()
+                .any(|finding| finding.reason.contains("max_inline_comments"))
+        );
     }
 
     #[test]
@@ -1231,11 +1263,13 @@ One concrete finding and one repo-history reminder.
         assert_eq!(unplaced.len(), 1);
         assert_eq!(unplaced[0].title, "Second issue");
         assert!(unplaced[0].reason.contains("individual retry failed"));
-        assert!(result
-            .publish_error
-            .as_deref()
-            .unwrap()
-            .contains("retried 2 finding(s) individually, posted 1, failed 1"));
+        assert!(
+            result
+                .publish_error
+                .as_deref()
+                .unwrap()
+                .contains("retried 2 finding(s) individually, posted 1, failed 1")
+        );
     }
 
     #[test]
@@ -1362,11 +1396,15 @@ One concrete finding and one repo-history reminder.
         let trigger = auto_trigger("VitaDynamics/Vvbot", 7);
 
         let start_body = auto_review_start_comment_body(&config, &trigger);
-        assert!(start_body.starts_with("<!-- astrcode-auto-review -->\n我是 whatevertogo 的替身。"));
+        assert!(
+            start_body.starts_with("<!-- astrcode-auto-review -->\n我是 whatevertogo 的替身。")
+        );
         assert!(start_body.contains("已启动自动审查"));
 
         let final_body = review_comment_body(&config, &trigger, "s1", "No issues.");
-        assert!(final_body.starts_with("<!-- astrcode-auto-review -->\n我是 whatevertogo 的替身。"));
+        assert!(
+            final_body.starts_with("<!-- astrcode-auto-review -->\n我是 whatevertogo 的替身。")
+        );
         assert!(final_body.contains("触发：新 PR 自动审查"));
 
         let failure_body = auto_review_failure_comment_body(&config, &trigger, "timeout");
@@ -1402,9 +1440,11 @@ One concrete finding and one repo-history reminder.
         .unwrap_err();
 
         assert_eq!(failed_attempts, 3);
-        assert!(error
-            .to_string()
-            .contains("checkout failed after 3 attempts"));
+        assert!(
+            error
+                .to_string()
+                .contains("checkout failed after 3 attempts")
+        );
     }
 
     #[test]
@@ -2296,14 +2336,18 @@ One concrete finding and one repo-history reminder.
         fs::write(root.join("REVIEW.md"), "new rule").unwrap();
         git(&["add", "REVIEW.md"]);
         commit();
-        assert!(root_review_rule(root, base.trim())
-            .unwrap()
-            .unwrap()
-            .ends_with("old rule"));
-        assert!(root_review_rule(root, "HEAD")
-            .unwrap()
-            .unwrap()
-            .ends_with("new rule"));
+        assert!(
+            root_review_rule(root, base.trim())
+                .unwrap()
+                .unwrap()
+                .ends_with("old rule")
+        );
+        assert!(
+            root_review_rule(root, "HEAD")
+                .unwrap()
+                .unwrap()
+                .ends_with("new rule")
+        );
     }
 
     #[test]
@@ -2383,9 +2427,11 @@ One concrete finding and one repo-history reminder.
 
         assert!(validated.inline_findings.is_empty());
         assert_eq!(validated.unplaced_findings.len(), 1);
-        assert!(validated.unplaced_findings[0]
-            .reason
-            .contains("already posted"));
+        assert!(
+            validated.unplaced_findings[0]
+                .reason
+                .contains("already posted")
+        );
     }
 
     #[test]

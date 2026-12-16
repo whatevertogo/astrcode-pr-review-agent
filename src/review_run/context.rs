@@ -110,7 +110,9 @@ pub(super) fn prepare(options: &Options, config: &Config) -> Result<ReviewSnapsh
         pr.head_ref_oid = head.clone();
         // Current descriptions may already describe later fixes: do not leak them
         // into a historical replay or pretend they described this old revision.
-        pr.body=Some(format!("历史提交 {head} 的审查；当前 PR 描述可能包含后续修复，因此省略。以此版本代码和提交意图为准。"));
+        pr.body = Some(format!(
+            "历史提交 {head} 的审查；当前 PR 描述可能包含后续修复，因此省略。以此版本代码和提交意图为准。"
+        ));
     }
     let worktree = checkout_pr(config, &options.repo, &pr)?;
     if options.head.is_some() {

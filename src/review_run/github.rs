@@ -1,3 +1,7 @@
+use std::io::Write;
+
+use fs2::FileExt;
+
 use super::*;
 
 const SUMMARY_MARKER: &str = "<!-- astrcode-review-summary:v2 -->";
@@ -262,8 +266,9 @@ pub(super) fn publish(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::cell::{Cell, RefCell};
+
+    use super::*;
 
     #[test]
     fn ambiguous_post_reconciles_full_partial_and_rejected_batches_before_replay() {
