@@ -53,6 +53,7 @@ struct Options {
     baseline: bool,
     publish: bool,
     prepare_only: bool,
+    pin_remote_base: bool,
 }
 
 impl Options {
@@ -166,6 +167,7 @@ fn input_key(
 
 pub async fn review_cli(args: Vec<String>) -> Result<()> {
     let mut options = Options::parse(args)?;
+    options.pin_remote_base = true;
     fs::create_dir_all(&options.output)?;
     options.output = fs::canonicalize(&options.output)?;
     let lock = OpenOptions::new()
@@ -268,8 +270,32 @@ pub async fn review_cli(args: Vec<String>) -> Result<()> {
     outcome
 }
 
-/// Opt-in poller entry. Its run-local cache and worktree never alter the legacy
-/// persistent session or staged files for the same PR.
+pub(super) fn quality_run_output_dir(
+    memory_dir: &Path,
+    repo: &str,
+    pr_number: u64,
+    head: &str,
+    base: &str,
+) -> PathBuf {
+    let short_head = if head.is_ascii() && head.len() > 12 {
+        &head[..12]
+    } else {
+        head
+    };
+    let short_base = if base.is_ascii() && base.len() > 12 {
+        &base[..12]
+    } else {
+        base
+    };
+    memory_dir
+        .join("quality-runs")
+        .join(repo_key(repo))
+        .join(format!("pr-{pr_number}-{short_head}-{short_base}"))
+}
+
+/// Opt-in poller entry. Stores run artifacts under `memory_dir/quality-runs` while reusing
+/// the configured shared worktree cache so PR reviews do not re-clone per revision or exceed
+/// Windows `MAX_PATH`.
 pub(super) async fn poll_review(
     config: &Config,
     state: &mut State,
@@ -291,11 +317,13 @@ pub(super) async fn poll_review(
     let head = identity["headRefOid"]
         .as_str()
         .context("missing head SHA")?;
-    let output = config
-        .memory_dir_path()?
-        .join("quality-runs")
-        .join(repo_key(&trigger.repo))
-        .join(format!("pr-{}-{head}-{base}", trigger.pr.number));
+    let output = quality_run_output_dir(
+        &config.memory_dir_path()?,
+        &trigger.repo,
+        trigger.pr.number,
+        head,
+        base,
+    );
     fs::create_dir_all(&output)?;
     let options = Options {
         repo: trigger.repo.clone(),
@@ -311,7 +339,6 @@ pub(super) async fn poll_review(
     lock.try_lock_exclusive()
         .context("review already running for this PR revision")?;
     let mut isolated = config.clone();
-    isolated.worktree_dir = output.join("worktrees").to_string_lossy().into_owned();
     isolated.json_repair_attempts = isolated.json_repair_attempts.min(1);
     let mut snapshot = context::prepare(&options, &isolated)?;
     snapshot.request = trigger_instruction(trigger);

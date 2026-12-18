@@ -124,7 +124,12 @@ pub(super) fn prepare(options: &Options, config: &Config) -> Result<ReviewSnapsh
         .trim()
         .to_owned();
     }
-    pin_base(&worktree, &pr.base_ref_name, &base_sha)?;
+    pin_base(
+        &worktree,
+        &pr.base_ref_name,
+        &base_sha,
+        options.pin_remote_base,
+    )?;
     let mut files: Vec<PullRequestApiFile> = if options.head.is_some() {
         let compare: Value = gh_json(&[
             "api",
@@ -255,7 +260,12 @@ pub(super) fn prepare(options: &Options, config: &Config) -> Result<ReviewSnapsh
     Ok(snapshot)
 }
 
-pub(super) fn pin_base(worktree: &Path, branch: &str, sha: &str) -> Result<()> {
+pub(super) fn pin_base(
+    worktree: &Path,
+    branch: &str,
+    sha: &str,
+    update_remote_ref: bool,
+) -> Result<()> {
     if run_command(
         "git",
         &["cat-file", "-e", &format!("{sha}^{{commit}}")],
@@ -265,12 +275,15 @@ pub(super) fn pin_base(worktree: &Path, branch: &str, sha: &str) -> Result<()> {
     {
         run_checkout_command("git", &["fetch", "origin", sha], Some(worktree))?;
     }
-    // These caches are run-local, so freezing this ref cannot move a resident PR's base.
-    run_command(
-        "git",
-        &["update-ref", &format!("refs/remotes/origin/{branch}"), sha],
-        Some(worktree),
-    )?;
+    if update_remote_ref {
+        // Only rewrite remote-tracking refs on run-local caches; resident poller runs
+        // share the bare repo cache and address revisions by explicit commit SHA.
+        run_command(
+            "git",
+            &["update-ref", &format!("refs/remotes/origin/{branch}"), sha],
+            Some(worktree),
+        )?;
+    }
     Ok(())
 }
 

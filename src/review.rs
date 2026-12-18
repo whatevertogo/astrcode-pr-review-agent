@@ -2006,6 +2006,8 @@ pub(crate) fn checkout_pr(config: &Config, repo: &str, pr: &PullRequest) -> Resu
     run_checkout_command(
         "git",
         &[
+            "-c",
+            "core.longpaths=true",
             "fetch",
             "--filter=blob:none",
             "--no-tags",
@@ -2018,7 +2020,14 @@ pub(crate) fn checkout_pr(config: &Config, repo: &str, pr: &PullRequest) -> Resu
     )?;
     run_checkout_command(
         "git",
-        &["checkout", "--force", "--detach", &pr.head_ref_oid],
+        &[
+            "-c",
+            "core.longpaths=true",
+            "checkout",
+            "--force",
+            "--detach",
+            &pr.head_ref_oid,
+        ],
         Some(&target),
     )?;
     Ok(target)
@@ -2070,7 +2079,10 @@ fn clone_repo_cache(repo: &str, repo_root: &Path, cache: &Path) -> Result<()> {
                     repo,
                     &staged_cache_arg,
                     "--",
+                    "-c",
+                    "core.longpaths=true",
                     "--bare",
+                    "--template=",
                     "--filter=blob:none",
                     "--no-tags",
                 ],
@@ -2080,13 +2092,18 @@ fn clone_repo_cache(repo: &str, repo_root: &Path, cache: &Path) -> Result<()> {
             Ok(staged_cache)
         },
     )?;
-    fs::rename(&staged_cache, cache).with_context(|| {
-        format!(
-            "move completed repo cache from {} to {}",
-            staged_cache.display(),
-            cache.display()
-        )
-    })?;
+    if let Err(error) = fs::rename(&staged_cache, cache) {
+        if cache.join("HEAD").exists() {
+            return Ok(());
+        }
+        return Err(error).with_context(|| {
+            format!(
+                "move completed repo cache from {} to {}",
+                staged_cache.display(),
+                cache.display()
+            )
+        });
+    }
     Ok(())
 }
 
@@ -2140,6 +2157,8 @@ fn create_worktree_from_cache(
             run_command_with_timeout(
                 "git",
                 &[
+                    "-c",
+                    "core.longpaths=true",
                     "--git-dir",
                     &cache_arg,
                     "worktree",
@@ -4261,12 +4280,17 @@ pub(crate) fn command_output_with_timeout(
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }
-    let path = std::env::var("PATH").unwrap_or_default();
-    let home = std::env::var("HOME").unwrap_or_default();
-    command.env("PATH", format!("{home}/bin:{home}/.local/bin:{path}"));
+    if let Some(augmented_path) = augmented_path_env() {
+        command.env("PATH", augmented_path);
+    }
 
     let stdout_file = tempfile::NamedTempFile::new()?;
     let stderr_file = tempfile::NamedTempFile::new()?;
+    // Never inherit the S5R worker's JSON-RPC stdin pipe: on Windows synchronous pipe handles,
+    // MinGW/UCRT children (e.g. git.exe) deadlock in CRT startup while the parent's stdin reader
+    // is blocked in ReadFile, and child tools must never consume RPC input.
+    command.stdin(Stdio::null());
+    command.env("GIT_TERMINAL_PROMPT", "0");
     command.stdout(Stdio::from(stdout_file.reopen()?));
     command.stderr(Stdio::from(stderr_file.reopen()?));
 
@@ -4296,6 +4320,30 @@ pub(crate) fn command_output_with_timeout(
     let stderr = fs::read_to_string(stderr_file.path()).unwrap_or_default();
 
     Ok((status.success(), stdout, stderr))
+}
+
+fn augmented_path_env() -> Option<std::ffi::OsString> {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    let existing = std::env::var_os("PATH");
+    build_augmented_path(home.as_deref(), existing.as_deref())
+}
+
+pub(crate) fn build_augmented_path(
+    home: Option<&Path>,
+    existing_path: Option<&std::ffi::OsStr>,
+) -> Option<std::ffi::OsString> {
+    let mut entries = Vec::new();
+    if let Some(home) = home {
+        entries.push(home.join("bin"));
+        entries.push(home.join(".local").join("bin"));
+    }
+    if let Some(existing) = existing_path {
+        entries.extend(std::env::split_paths(existing));
+    }
+    std::env::join_paths(entries).ok()
 }
 
 pub(crate) fn poll_command_timeout() -> Duration {

@@ -610,3 +610,37 @@ fn single_shard_fast_path_requires_single_shard_budget_and_no_migration() {
         &one_shard, 15, true
     ));
 }
+
+#[test]
+fn quality_run_output_dir_uses_short_shas_and_augmented_path_uses_platform_separator() {
+    let dir = quality_run_output_dir(
+        Path::new("C:/Users/example/.astrcode/pr-review-agent/memory"),
+        "whatevertogo/astrcodey",
+        100,
+        "962860384c7f50ade7f79d3955a78bf58cf52bf2",
+        "cb35e03d4161ec24137da7984608827eb07d4ea9",
+    );
+    assert_eq!(
+        dir.file_name().and_then(|name| name.to_str()),
+        Some("pr-100-962860384c7f-cb35e03d4161")
+    );
+    assert!(
+        dir.to_string_lossy().len() < 160,
+        "output dir should stay well below Windows MAX_PATH: {}",
+        dir.display()
+    );
+
+    let existing = std::env::join_paths([Path::new("/first"), Path::new("/second")]).unwrap();
+    let joined =
+        crate::review::build_augmented_path(Some(Path::new("/home/dev")), Some(&existing)).unwrap();
+    let parts: Vec<PathBuf> = std::env::split_paths(&joined).collect();
+    assert_eq!(
+        parts,
+        vec![
+            PathBuf::from("/home/dev").join("bin"),
+            PathBuf::from("/home/dev").join(".local").join("bin"),
+            PathBuf::from("/first"),
+            PathBuf::from("/second"),
+        ]
+    );
+}
