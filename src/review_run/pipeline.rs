@@ -131,7 +131,12 @@ pub(super) async fn analyze(
     history: &str,
 ) -> Result<ReviewRunResult> {
     let worktree = checkout_pr(config, &snapshot.repo, &snapshot.pr)?;
-    context::pin_base(&worktree, &snapshot.pr.base_ref_name, &snapshot.base_sha)?;
+    context::pin_base(
+        &worktree,
+        &snapshot.pr.base_ref_name,
+        &snapshot.base_sha,
+        options.pin_remote_base,
+    )?;
     let actual = run_command("git", &["rev-parse", "HEAD"], Some(&worktree))?;
     anyhow::ensure!(
         actual.trim() == snapshot.pr.head_ref_oid,
